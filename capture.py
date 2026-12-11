@@ -8,17 +8,26 @@ import sys
 from threading import Lock
 import time
 
+import chess
 import numpy as np
 from PySide6.QtCore import QThread, Signal
 
 from practice_engine import PracticeEngine
-from recognition import (BoardRecognizer, Orientation, calibration_is_black,
+from recognition import (BoardRecognizer, Orientation,
                          remove_overlay_tints, screen_square, OVERLAY_BGR,
                          START_POSITION, to_placement)
 from tracker import PositionTracker, SETTLE_SECONDS, Tracking
 from wayland_capture import BOARD_PIXELS, HEADER, MAX_FRAME_AGE, PACKET_BYTES
 
 ROOT = Path(__file__).resolve().parent
+PROFILE_PATH = ROOT / "piece_templates.npy"
+START_PLACEMENTS = (chess.STARTING_BOARD_FEN, to_placement(START_POSITION[::-1]))
+
+
+def analysis_fen(status, turn, black):
+    if black is not None and turn == (not black) and not status.game_over:
+        return status.fen
+    return None
 
 
 class FrameStream:
@@ -43,11 +52,11 @@ class CaptureWorker(QThread):
     report = Signal(str)
     board_report = Signal(object, object, int)
     engine_report = Signal(object)
+    capture_ended = Signal()
 
     def __init__(self, region):
         super().__init__()
         self.region = region
-        self.pending_reset = None
         self.analysis_enabled = False
         self.analyzer = None
         self.control = Lock()
@@ -63,12 +72,6 @@ class CaptureWorker(QThread):
     def result_is_current(self, result):
         with self.control:
             return self.analyzer is not None and self.analyzer.is_current(result)
-
-    def reset_position(self, *, calibrate=False):
-        with self.control:
-            if self.analyzer is not None:
-                self.analyzer.submit(None)
-            self.pending_reset = calibrate
 
     def set_overlay_move(self, move, black):
         with self.control:
@@ -87,14 +90,11 @@ class CaptureWorker(QThread):
                 highlight: until for highlight, until in self.overlay_recent.items()
                 if captured_at <= until
             }
-            current_tiles = {highlight[:2] for highlight in self.overlay_current}
-            recent = tuple(highlight for highlight in self.overlay_recent
-                           if highlight[:2] not in current_tiles)
-            return self.overlay_current + recent
+            return tuple(dict.fromkeys((*self.overlay_current, *self.overlay_recent)))
 
     def run(self):
         process = None
-        profile = ROOT / "piece_templates.npy"
+        profile = PROFILE_PATH
         recognizer = None
         if profile.exists():
             try:
@@ -106,8 +106,8 @@ class CaptureWorker(QThread):
         tracker = PositionTracker()
         orientation = Orientation()
         calibration_since = None
-        calibration = False
         pending_calibration = None
+        next_calibration = 0.0
         last_timestamp = -float("inf")
         expired = False
         last_status = None
@@ -133,25 +133,15 @@ class CaptureWorker(QThread):
             )
             fd = process.stdout.fileno()
             self.report.emit("Share the selected monitor in KDE")
-            publish(Tracking("Show the starting board" if recognizer else "Show the starting board, then select Calibrate"))
+            publish(Tracking("Show the starting board for automatic calibration"))
 
             while not self.isInterruptionRequested():
                 ready, _, _ = select.select([fd], [], [], 0.025)
                 now = time.monotonic()
-                with self.control:
-                    reset, self.pending_reset = self.pending_reset, None
-                if reset is not None:
-                    calibration = reset
-                    tracker = PositionTracker()
-                    orientation = Orientation()
-                    last_status = None
-                    pending_calibration = None
-                    calibration_since = None
-                    publish(Tracking("Calibrating starting board…" if calibration else "Show the starting board"))
-
                 if not ready:
                     if last_timestamp != -float("inf") and now - last_timestamp > MAX_FRAME_AGE and not expired:
                         expired = True
+                        pending_calibration = None
                         analyzer.submit(None)
                         publish(tracker.invalidate("Capture stalled · waiting for fresh frames"))
                     continue
@@ -167,6 +157,7 @@ class CaptureWorker(QThread):
                 now = time.monotonic()
                 age = now - captured_at
                 if not math.isfinite(captured_at) or not 0 <= age <= MAX_FRAME_AGE or captured_at <= last_timestamp:
+                    pending_calibration = None
                     analyzer.submit(None)
                     publish(tracker.invalidate("Waiting for fresh frames"))
                     continue
@@ -176,30 +167,33 @@ class CaptureWorker(QThread):
                 started = time.perf_counter()
                 frame = remove_overlay_tints(frame, self.visible_highlights(captured_at))
 
-                if calibration:
-                    # The user confirms this is a standard starting board. Colour
-                    # distinguishes which side is at the top before labels exist.
-                    if pending_calibration is None:
-                        try:
-                            pending_calibration = BoardRecognizer(frame, black=calibration_is_black(frame))
-                            calibration_since = captured_at
-                        except ValueError as error:
-                            publish(Tracking(str(error)))
-                    else:
+                squares = recognizer.scan(frame) if recognizer is not None else None
+                if orientation.black is None:
+                    # A saved profile that clearly sees a different position must
+                    # not relabel that position as the starting board.
+                    can_calibrate = squares is None or "?" in squares
+                    if pending_calibration is not None:
                         placement, unknown = pending_calibration.read(frame)
-                        if (unknown or pending_calibration.motion or placement not in
-                                (to_placement(START_POSITION), to_placement(START_POSITION[::-1]))):
+                        if (not can_calibrate or unknown or pending_calibration.motion
+                                or placement not in START_PLACEMENTS):
                             pending_calibration = None
                         elif captured_at - calibration_since >= SETTLE_SECONDS:
                             recognizer = pending_calibration
-                            calibration = False
+                            pending_calibration = None
+                            squares = recognizer.scan(frame)
                             try:
                                 recognizer.save(profile)
                             except OSError as error:
                                 self.report.emit(f"Calibration usable for this session · {error}")
+                    elif can_calibrate and captured_at >= next_calibration:
+                        next_calibration = captured_at + 0.25
+                        try:
+                            pending_calibration = BoardRecognizer.calibrate(frame)
+                            calibration_since = captured_at
+                        except ValueError:
+                            pass
 
-                if recognizer is not None and not calibration:
-                    squares = recognizer.scan(frame)
+                if squares is not None:
                     recognition_ms = (time.perf_counter() - started) * 1000
                     unknown = int((squares == "?").sum())
                     placement = orientation.canonical(squares, tracker.board.board_fen())
@@ -209,11 +203,8 @@ class CaptureWorker(QThread):
                         if placement is not None else tracker.invalidate("Show a clear starting board to detect orientation")
                     )
                     tracking_ms = (time.perf_counter() - start_tracking) * 1000
-                    fen = status.fen if tracker.board.turn == (orientation.black is False) else None
-                    # Do not submit a request while a GUI reset is queued.
-                    with self.control:
-                        if self.pending_reset is None:
-                            analyzer.submit(fen, fresh_until=captured_at + MAX_FRAME_AGE)
+                    fen = analysis_fen(status, tracker.board.turn, orientation.black)
+                    analyzer.submit(fen, board=tracker.board, fresh_until=captured_at + MAX_FRAME_AGE)
                     publish(status, unknown)
                     measurements.append((age * 1000, prep_ms, recognition_ms, tracking_ms))
                 else:
@@ -232,6 +223,8 @@ class CaptureWorker(QThread):
         except (OSError, ValueError) as error:
             self.report.emit(f"Capture error · {error}")
         finally:
+            analyzer.set_enabled(False)
+            self.capture_ended.emit()
             if process is not None:
                 if process.poll() is None:
                     process.terminate()

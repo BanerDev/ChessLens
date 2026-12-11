@@ -59,7 +59,7 @@ def remove_overlay_tints(frame, expected=()):
     corners = np.stack([tiles[:, :, y, x] for y in (8, 55) for x in (8, 55)], axis=2)
     background = np.median(corners, axis=2)
     bases = np.median(background[LIGHT_TILES], axis=0), np.median(background[~LIGHT_TILES], axis=0)
-    corrected = None
+    tints = {}
     for row, column, colour in expected:
         base = bases[0 if LIGHT_TILES[row, column] else 1]
         direction = np.asarray(colour) - base
@@ -70,15 +70,19 @@ def remove_overlay_tints(frame, expected=()):
         alpha = (delta @ direction) / magnitude
         if not 0.008 <= alpha <= (OVERLAY_ALPHA + 8) / 255:
             continue
-        if np.max(np.abs(delta - alpha * direction)) > 4:
-            continue
-        if corrected is None:
-            corrected = frame.copy()
-        output = tiles_of(corrected)
+        error = float(np.max(np.abs(delta - alpha * direction)))
+        if error <= 4 and ((row, column) not in tints or error < tints[row, column][0]):
+            tints[row, column] = (error, alpha, colour)
+    if not tints:
+        return frame
+
+    corrected = frame.copy()
+    output = tiles_of(corrected)
+    for (row, column), (_, alpha, colour) in tints.items():
         output[row, column] = np.clip(np.rint(
             (tiles[row, column].astype(np.float32) - alpha * np.asarray(colour)) / (1 - alpha)
         ), 0, 255).astype(np.uint8)
-    return frame if corrected is None else corrected
+    return corrected
 
 
 def to_placement(squares):
@@ -99,9 +103,31 @@ class BoardRecognizer:
             raise ValueError("Calibration cannot distinguish all starting pieces")
 
     @classmethod
+    def calibrate(cls, frame):
+        """Build templates only from a frame consistent with the initial setup."""
+        black = calibration_is_black(frame)
+        candidate = cls(frame, black=black)
+        # A template cannot validate its own label. Test duplicated starting
+        # pieces against the other examples of that piece and its alternatives.
+        for index, template in enumerate(candidate.pieces):
+            distances = np.abs(candidate.pieces - template).mean(axis=1)
+            distances[index] = np.inf
+            scores = np.minimum.reduceat(distances, candidate.offsets)
+            label = np.searchsorted(candidate.offsets, index, side="right") - 1
+            if candidate.labels[label].lower() in ("k", "q"):
+                continue
+            best = scores.argmin()
+            if best != label or scores[best] > 0.09 or np.partition(scores, 1)[1] - scores[best] < 0.012:
+                raise ValueError("Calibration needs the standard starting position and a clear board")
+        return candidate
+
+    @classmethod
     def load(cls, path):
         instance = cls.__new__(cls)
         templates = np.load(path, allow_pickle=False)
+        if not isinstance(templates, np.ndarray):
+            templates.close()
+            raise ValueError("Invalid calibration profile")
         if (templates.shape != (64, 1568) or templates.dtype.kind != "f"
                 or not np.isfinite(templates).all()
                 or templates.min() < 0 or templates.max() > 1):
@@ -148,21 +174,27 @@ class BoardRecognizer:
 
     def scan(self, frame):
         """Return screen order and classify only tiles whose relevant pixels changed."""
-        tiles = tiles_of(frame).reshape(64, 64, 64, 3)
         self.motion = False
-        if self.previous is None:
-            changed = np.ones(64, dtype=bool)
-        else:
-            inner, previous = tiles[:, 4:-4, 4:-4], self.previous[:, 4:-4, 4:-4]
-            changed = np.any(inner != previous, axis=(1, 2, 3))
+        if self.previous is not None:
+            delta = cv2.absdiff(frame, self.previous)
+            if not cv2.countNonZero(delta.reshape(1, -1)):
+                return self.squares.copy()
+            inner = tiles_of(delta)[:, :, 4:-4, 4:-4]
+            changed = np.fromiter(
+                (cv2.countNonZero(tile.reshape(56, -1)) != 0 for row in inner for tile in row),
+                dtype=bool, count=64,
+            )
             if changed.any():
-                delta = cv2.absdiff(inner[changed].reshape(-1, 56, 3),
-                                    previous[changed].reshape(-1, 56, 3))
                 # Ignore small rounding differences from inverting an overlay tint.
-                self.motion = int((delta > 18).sum()) >= 90
+                moving = cv2.compare(inner[changed.reshape(8, 8)].reshape(-1, 56 * 3), 18, cv2.CMP_GT)
+                self.motion = cv2.countNonZero(moving) >= 90
+        else:
+            changed = np.ones(64, dtype=bool)
+
         if changed.any():
-            self.squares[changed] = self.classify(extract_features(tiles[changed]))
-            self.previous = tiles
+            selected = tiles_of(frame)[changed.reshape(8, 8)]
+            self.squares[changed] = self.classify(extract_features(selected))
+        self.previous = frame.copy()
         return self.squares.copy()
 
     def read(self, frame):
@@ -173,10 +205,14 @@ class BoardRecognizer:
 class Orientation:
     def __init__(self):
         self.black = None
+        self.previous = None
+        self.placements = None
 
     def canonical(self, squares, tracked_placement):
-        white = to_placement(squares)
-        black = to_placement(squares[::-1])
+        if self.previous is None or not np.array_equal(squares, self.previous):
+            self.previous = squares.copy()
+            self.placements = to_placement(squares), to_placement(squares[::-1])
+        white, black = self.placements
         if white != black:
             if white == tracked_placement:
                 self.black = False

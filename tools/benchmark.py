@@ -38,6 +38,7 @@ def load_application(baseline):
     import desktop
     import recognition
     import tracker
+    cv2.setNumThreads(1)
     module = ModuleType("head")
     module.Overlay = desktop.Overlay
     module.BoardRecognizer = recognition.BoardRecognizer

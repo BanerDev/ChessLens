@@ -63,6 +63,7 @@ class PracticeEngine:
         self.engine_factory = engine_factory
         self.condition = Condition()
         self.requested = None
+        self.requested_board = None
         self.revision = 0
         self.enabled = False
         self.closed = False
@@ -74,10 +75,11 @@ class PracticeEngine:
         with self.condition:
             self.enabled = enabled
             self.requested = None
+            self.requested_board = None
             self.revision += 1
             self.condition.notify()
 
-    def submit(self, fen, *, fresh_until=0.0):
+    def submit(self, fen, *, board=None, fresh_until=0.0):
         with self.condition:
             if self.closed or not self.enabled:
                 return
@@ -85,6 +87,7 @@ class PracticeEngine:
             if fen == self.requested:
                 return
             self.requested = fen
+            self.requested_board = board.copy() if fen and board is not None else None
             self.revision += 1
             text = "Analysing…" if fen else "Waiting for a verified position on your turn"
             self.emit(EngineResult(self.revision, text))
@@ -106,12 +109,16 @@ class PracticeEngine:
                     self.condition.wait_for(lambda: self.closed or self.revision != handled)
                     if self.closed:
                         return
-                    handled, fen = self.revision, self.requested
+                    handled, fen, history = self.revision, self.requested, self.requested_board
                 if fen is None:
                     continue
 
                 try:
                     board = validated_board(fen)
+                    if history is not None:
+                        if history.fen(en_passant="fen") != fen:
+                            raise ValueError("Stockfish request history does not match the position")
+                        board = history
                     if board.is_game_over():
                         result = EngineResult(handled, "Game complete")
                     else:

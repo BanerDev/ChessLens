@@ -130,7 +130,7 @@ class ChessLens(QWidget):
         self.reselecting = False
         self.closing = False
         self.setWindowTitle("ChessLens")
-        self.setMinimumWidth(350)
+        self.setMinimumWidth(320)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 16, 20, 16)
@@ -149,23 +149,16 @@ class ChessLens(QWidget):
         self.analysis_button = QPushButton("Start Analysis")
         self.analysis_button.setObjectName("primary")
         self.analysis_button.clicked.connect(self.toggle_analysis)
-        self.calibrate_button = QPushButton("Calibrate")
-        self.calibrate_button.setToolTip("Use the standard starting position with the full board in the selected region")
-        self.calibrate_button.clicked.connect(lambda: self.reset_position(calibrate=True))
-        self.reset_button = QPushButton("New Game")
-        self.reset_button.setToolTip("Reset tracking when the visible board is in the standard starting position")
-        self.reset_button.clicked.connect(self.reset_position)
         self.shortcut_status = QLabel("Registering Ctrl+Alt+A…")
         self.shortcut_status.setObjectName("subtle")
 
         for label in (title, self.status, self.details, self.analysis_status):
             label.setWordWrap(True)
             layout.addWidget(label)
-        for buttons in ((self.select_button, self.analysis_button), (self.calibrate_button, self.reset_button)):
-            row = QHBoxLayout()
-            for button in buttons:
-                row.addWidget(button)
-            layout.addLayout(row)
+        controls = QHBoxLayout()
+        controls.addWidget(self.select_button)
+        controls.addWidget(self.analysis_button)
+        layout.addLayout(controls)
         layout.addWidget(self.shortcut_status)
         self.set_controls(False)
         self.setStyleSheet("""
@@ -213,8 +206,7 @@ class ChessLens(QWidget):
             read_command()
 
     def set_controls(self, active):
-        for button in (self.analysis_button, self.calibrate_button, self.reset_button):
-            button.setEnabled(active)
+        self.analysis_button.setEnabled(active)
 
     def select_region(self):
         if self.worker is not None:
@@ -259,6 +251,7 @@ class ChessLens(QWidget):
         self.worker.report.connect(self.capture_report)
         self.worker.board_report.connect(self.board_report)
         self.worker.engine_report.connect(self.engine_report)
+        self.worker.capture_ended.connect(self.capture_ended)
         self.worker.finished.connect(self.capture_finished)
         self.worker.start()
         self.set_controls(True)
@@ -273,8 +266,6 @@ class ChessLens(QWidget):
         if self.overlay is not None:
             if black is not None:
                 self.overlay.set_orientation(black)
-            if not result.fen:
-                self.overlay.set_move(None)
         side = "" if black is None else ("Black · " if black else "White · ")
         suffix = f" · {unknown} uncertain" if unknown else ""
         self.details.setText(side + result.message + suffix)
@@ -286,16 +277,6 @@ class ChessLens(QWidget):
             self.analysis_status.setText(result.text)
             if self.overlay is not None:
                 self.overlay.set_move(result.move)
-
-    def reset_position(self, *, calibrate=False):
-        if self.worker is None:
-            return
-        self.worker.reset_position(calibrate=calibrate)
-        if self.overlay is not None:
-            self.overlay.set_move(None)
-        self.details.setText("Calibrating…" if calibrate else "Waiting for the starting board")
-        if self.enabled:
-            self.analysis_status.setText("Waiting for a verified position on your turn")
 
     def toggle_analysis(self):
         if self.closing or self.reselecting or self.worker is None or not self.worker.isRunning():
@@ -316,6 +297,11 @@ class ChessLens(QWidget):
             self.overlay.set_move(None)
         self.analysis_button.setText("Start Analysis")
         self.analysis_status.setText("Analysis paused")
+
+    def capture_ended(self):
+        if self.sender() is self.worker:
+            self.stop_analysis()
+            self.set_controls(False)
 
     def capture_finished(self):
         if self.sender() is not self.worker:
@@ -364,6 +350,10 @@ def run(argv):
         socket.disconnectFromServer()
         return 0
 
+    import cv2
+
+    # Board-sized operations are faster without OpenCV's desktop-sized pool.
+    cv2.setNumThreads(1)
     app = QApplication(argv)
     app.setApplicationName("ChessLens")
     app.setDesktopFileName(APPLICATION_ID)

@@ -10,6 +10,7 @@ SETTLE_SECONDS = 0.080
 class Tracking:
     message: str
     fen: str | None = None
+    game_over: bool = False
 
 
 def placement_key(board):
@@ -54,6 +55,7 @@ class PositionTracker:
     def __init__(self):
         self.board = chess.Board()
         self.synced = False
+        self.finished = False
         self.last_observed = -float("inf")
         self.pending = None
         self.pending_since = 0.0
@@ -79,6 +81,8 @@ class PositionTracker:
             return self.invalidate("Waiting for board motion to stop")
 
         current = self.board.board_fen()
+        if self.finished and placement != current:
+            return self.invalidate("Game finished · select the region again for a new game")
         if self.synced and placement == current and self.result.fen:
             return self.result
         if placement != self.pending:
@@ -106,5 +110,14 @@ class PositionTracker:
         self.rejected = None
         turn = "White" if self.board.turn else "Black"
         last = self.board.peek().uci() if self.board.move_stack else "—"
-        self.result = Tracking(f"{turn} to move · last move {last}", self.board.fen())
+        outcome = self.board.outcome()
+        if outcome:
+            reason = outcome.termination.name.replace("_", " ").capitalize()
+            winner = "Draw" if outcome.winner is None else ("White wins" if outcome.winner else "Black wins")
+            message = f"{reason} · {winner}"
+        else:
+            suffix = " · check" if self.board.is_check() else ""
+            message = f"{turn} to move · last move {last}{suffix}"
+        self.finished = outcome is not None
+        self.result = Tracking(message, self.board.fen(en_passant="fen"), self.finished)
         return self.result
