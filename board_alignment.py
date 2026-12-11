@@ -26,7 +26,11 @@ def axis_candidates(profile, offset, size):
     peaks = cv2.dilate(profile.astype(np.float32)[None, :], np.ones((1, 5), np.uint8))[0]
     strengths = peaks[np.minimum(boundaries, extent)]
     scores = 0.65 * strengths.mean(axis=2) + 0.35 * strengths.min(axis=2)
-    scores[(lefts + spans > extent)] = 0
+    # Six distinct internal transitions must support each axis. Without
+    # this check, a rectangular pattern can be clipped to a weaker square
+    # candidate that agrees with only part of the visible checkerboard.
+    supported = np.partition(strengths, 1, axis=2)[:, :, 1] >= 0.18
+    scores[(lefts + spans > extent) | ~supported] = 0
     candidates = []
     for _ in range(18):
         row, col = np.unravel_index(scores.argmax(), scores.shape)
