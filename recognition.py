@@ -249,15 +249,23 @@ class Orientation:
         self.previous = None
         self.placements = None
 
-    def canonical(self, squares, tracked_placement, *, opening_side=None):
+    def placements_for(self, squares):
         if self.previous is None or not np.array_equal(squares, self.previous):
             self.previous = squares.copy()
             self.placements = to_placement(squares), to_placement(squares[::-1])
-        white, black = self.placements
-        if self.black is None:
-            if opening_side is True and (black == tracked_placement or black in WHITE_OPENINGS):
+        return self.placements
+
+    def opening_visible(self, squares, *, include_first_move):
+        white, black = self.placements_for(squares)
+        return (chess.STARTING_BOARD_FEN in (white, black)
+                or (include_first_move and black in WHITE_OPENINGS))
+
+    def canonical(self, squares, tracked_placement, *, opening_side=None, new_game=False):
+        white, black = self.placements_for(squares)
+        if self.black is None or (new_game and opening_side is not None):
+            if opening_side is True and (black == chess.STARTING_BOARD_FEN or black in WHITE_OPENINGS):
                 self.black = True
-            elif opening_side is False and white == tracked_placement:
+            elif opening_side is False and white == chess.STARTING_BOARD_FEN:
                 self.black = False
         elif white != black:
             if white == tracked_placement:

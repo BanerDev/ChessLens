@@ -253,7 +253,7 @@ class ReleasePracticeTests(unittest.TestCase):
                         timestamp += 0.2
                         self.assertEqual(orientation.black, black)
                         self.assertEqual(result.fen, board.fen(en_passant="fen"))
-                        self.assertEqual(tracker.board.move_stack, board.move_stack)
+                        self.assertEqual(tracker.board.move_stack, [] if board.is_game_over() else board.move_stack)
                         expected = result.fen if board.turn != black and not board.is_game_over() else None
                         self.assertEqual(analysis_fen(result, tracker.board.turn, orientation.black), expected)
                     self.assertTrue(board.is_checkmate())

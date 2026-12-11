@@ -59,7 +59,7 @@ def run(region):
     Thread(target=send_frames, daemon=True, name="chesslens-frame-pipe").start()
 
     def receive_frame(frame):
-        nonlocal next_frame, aligned, proposed, next_probe, missing_sent
+        nonlocal next_frame, aligned, proposed, next_probe, missing_sent, rough
         started = time.monotonic()
         if not frame.isValid() or started < next_frame or packets.full():
             return
@@ -80,10 +80,13 @@ def run(region):
         if started >= next_probe:
             next_probe = started + 0.25
             if aligned is not None and not grid_intact(matrix, aligned):
+                rough = aligned
                 aligned = None
                 proposed = None
             if aligned is None:
                 candidate = find_board(matrix, rough)
+                if candidate is None:
+                    candidate = find_board(matrix, rough, wider=True)
                 if candidate is not None and candidate == proposed:
                     aligned = candidate
                 proposed = candidate

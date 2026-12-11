@@ -50,6 +50,16 @@ class AlignmentTests(unittest.TestCase):
                         ):
                             self.assertLessEqual(abs(edge - expected), 1.6)
 
+    def test_wider_search_reacquires_a_resized_board_elsewhere_in_the_area(self):
+        frame = np.full((650, 750, 3), 33, dtype=np.uint8)
+        old = 20, 24, 560, 560
+        resized = 323, 241, 368, 368
+        x, y, w, h = resized
+        frame[y:y + h, x:x + w] = checkerboard(w)
+        self.assertFalse(grid_intact(frame, old))
+        self.assertIsNone(find_board(frame, old))
+        self.assertEqual(find_board(frame, old, wider=True), resized)
+
     def test_no_grid_is_not_promoted_to_board(self):
         uniform = np.full((520, 520, 3), 90, dtype=np.uint8)
         self.assertIsNone(find_board(uniform, (10, 10, 500, 500)))

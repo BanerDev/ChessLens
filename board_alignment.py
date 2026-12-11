@@ -12,35 +12,63 @@ def edge_profile(image, *, horizontal=False):
     return np.r_[0.0, (delta.max(axis=2) >= 23).mean(axis=0), 0.0]
 
 
-def axis_candidates(profile, offset, size):
+def wider_hypotheses(profile):
+    """Extrapolate grids from pairs of strong edges anywhere in the selection."""
+    peaks = profile.copy()
+    locations = []
+    for _ in range(28):
+        index = int(peaks.argmax())
+        if peaks[index] < 0.18:
+            break
+        locations.append(index)
+        peaks[max(0, index - 4):index + 5] = 0
+
     extent = len(profile) - 1
-    pad = max(20, round(size * 0.18))
-    widths = np.arange(max(80, size - pad), min(extent, size + pad) + 1)
+    locations.sort()
+    hypotheses = set()
+    for i, first in enumerate(locations):
+        for second in locations[i + 1:]:
+            for spacing in range(3, 7):
+                step = (second - first) / spacing
+                width = round(8 * step)
+                if not 80 <= width <= extent:
+                    continue
+                for line in range(1, 8 - spacing):
+                    left = round(first - line * step)
+                    if 0 <= left <= extent - width:
+                        hypotheses.add((left, width))
+    if not hypotheses:
+        return np.empty(0, dtype=int), np.empty(0, dtype=int)
+    return np.array(sorted(hypotheses)).T
+
+
+def axis_candidates(profile, offset, size, *, wider=False):
+    extent = len(profile) - 1
+    if wider:
+        lefts, widths = wider_hypotheses(profile)
+    else:
+        pad = max(20, round(size * 0.18))
+        widths = np.arange(max(80, size - pad), min(extent, size + pad) + 1)
+        lefts = np.arange(max(0, offset - pad), min(extent, offset + pad) + 1)
+        lefts, widths = (values.ravel() for values in np.meshgrid(lefts, widths))
     if not len(widths):
         return []
 
-    lefts = np.arange(max(0, offset - pad), min(extent, offset + pad) + 1)
-    spans = widths[:, None]
-    boundaries = lefts[None, :, None] + np.rint(spans[:, :, None] * np.arange(1, 8) / 8).astype(int)
+    boundaries = lefts[:, None] + np.rint(widths[:, None] * np.arange(1, 8) / 8).astype(int)
     # Rasterized cells are sometimes one pixel wider than their neighbours.
     peaks = cv2.dilate(profile.astype(np.float32)[None, :], np.ones((1, 5), np.uint8))[0]
     strengths = peaks[np.minimum(boundaries, extent)]
-    scores = 0.65 * strengths.mean(axis=2) + 0.35 * strengths.min(axis=2)
-    # Six distinct internal transitions must support each axis. Without
-    # this check, a rectangular pattern can be clipped to a weaker square
-    # candidate that agrees with only part of the visible checkerboard.
-    supported = np.partition(strengths, 1, axis=2)[:, :, 1] >= 0.18
-    scores[(lefts + spans > extent) | ~supported] = 0
+    scores = 0.65 * strengths.mean(axis=1) + 0.35 * strengths.min(axis=1)
+    supported = np.partition(strengths, 1, axis=1)[:, 1] >= 0.18
+    scores[(lefts + widths > extent) | ~supported] = 0
     candidates = []
     for _ in range(18):
-        row, col = np.unravel_index(scores.argmax(), scores.shape)
-        score = float(scores[row, col])
+        index = scores.argmax()
+        score = float(scores[index])
         if score < 0.15:
             break
-        start, width = int(lefts[col]), int(widths[row])
-        predicted = boundaries[row, col]
         hits = []
-        for position in predicted:
+        for position in boundaries[index]:
             low, high = max(0, position - 2), min(extent, position + 2)
             hits.append(low + profile[low:high + 1].argmax())
         step = float(np.dot(np.arange(-3, 4), hits) / 28)
@@ -49,7 +77,8 @@ def axis_candidates(profile, offset, size):
         if (0 <= start < end <= extent and max(abs(np.asarray(hits) - center - np.arange(-3, 4) * step)) <= 2
                 and not any(abs(start - left) <= 2 and abs(end - right) <= 2 for _, left, right in candidates)):
             candidates.append((score, start, end))
-        scores[max(0, row - 5):row + 6, max(0, col - 4):col + 5] = 0
+        close = (abs(lefts - lefts[index]) <= 4) & (abs(widths - widths[index]) <= 5)
+        scores[close] = 0
     return candidates
 
 
@@ -75,11 +104,11 @@ def checker_score(image, bounds):
     return float(agrees.mean())
 
 
-def find_board(image, rough):
+def find_board(image, rough, *, wider=False):
     """Return a native-pixel (x, y, width, height) with exclusive far edges."""
     x, y, width, height = rough
-    columns = axis_candidates(edge_profile(image), x, width)
-    rows = axis_candidates(edge_profile(image, horizontal=True), y, height)
+    columns = axis_candidates(edge_profile(image), x, width, wider=wider)
+    rows = axis_candidates(edge_profile(image, horizontal=True), y, height, wider=wider)
     best = None
     for x_score, left, right in columns:
         for y_score, top, bottom in rows:

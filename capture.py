@@ -120,6 +120,7 @@ class CaptureWorker(QThread):
         last_timestamp = -float("inf")
         board_bounds = None
         expired = False
+        grid_missing_since = None
         last_status = None
         last_stats = time.monotonic()
         measurements = []
@@ -158,6 +159,8 @@ class CaptureWorker(QThread):
                         pending_calibration = None
                         analyzer.submit(None)
                         publish(tracker.invalidate("Capture stalled · waiting for fresh frames"))
+                    if grid_missing_since is not None and now - grid_missing_since >= 4:
+                        publish(Tracking("Board not located · adjust it in the saved area or Select Region"))
                     continue
 
                 chunk = os.read(fd, 1_048_576)
@@ -179,6 +182,7 @@ class CaptureWorker(QThread):
                 last_timestamp = captured_at
                 expired = False
                 if not bounds[2] or not bounds[3]:
+                    grid_missing_since = now
                     if board_bounds is not None:
                         board_bounds = None
                         self.board_bounds.emit(None)
@@ -186,6 +190,7 @@ class CaptureWorker(QThread):
                     analyzer.submit(None)
                     publish(tracker.invalidate("Waiting for a clear 8 × 8 grid"))
                     continue
+                grid_missing_since = None
                 if bounds != board_bounds:
                     board_bounds = bounds
                     analyzer.submit(None)
@@ -198,11 +203,14 @@ class CaptureWorker(QThread):
 
                 squares = recognizer.scan(frame) if recognizer is not None else None
                 opening_side = None
-                if orientation.black is None:
+                new_game_visible = (tracker.can_start_new_game and squares is not None
+                                    and orientation.opening_visible(squares, include_first_move=tracker.terminal is not None))
+                if orientation.black is None or tracker.terminal is not None or new_game_visible:
                     try:
                         opening_side = calibration_is_black(frame)
                     except ValueError:
                         pass
+                if orientation.black is None or tracker.terminal is not None:
                     # A saved profile that clearly sees a different position must
                     # not relabel that position as the starting board.
                     can_calibrate = squares is None or "?" in squares
@@ -217,6 +225,7 @@ class CaptureWorker(QThread):
                             pending_calibration = None
                             squares = recognizer.scan(frame)
                             save_recognizer = True
+                            new_game_visible = tracker.can_start_new_game
                     elif can_calibrate and opening_side is not None and captured_at >= next_calibration:
                         next_calibration = captured_at + 0.25
                         try:
@@ -228,20 +237,22 @@ class CaptureWorker(QThread):
                 if squares is not None:
                     recognition_ms = (time.perf_counter() - started) * 1000
                     unknown = int((squares == "?").sum())
-                    placement = orientation.canonical(squares, tracker.board.board_fen(), opening_side=opening_side)
+                    placement = orientation.canonical(squares, tracker.board.board_fen(),
+                                                      opening_side=opening_side, new_game=new_game_visible)
                     with self.control:
                         confirmed_opening = self.confirmed_opening
                     start_tracking = time.perf_counter()
                     status = (
                         tracker.observe(placement, unknown, captured_at=captured_at, motion=recognizer.motion,
                                         black=orientation.black is True, confirmed_opening=confirmed_opening)
-                        if placement is not None else tracker.invalidate("Show a clear starting board to detect orientation")
+                        if placement is not None and (not new_game_visible or opening_side is not None)
+                        else tracker.invalidate("Show a clear starting board to detect orientation")
                     )
                     tracking_ms = (time.perf_counter() - start_tracking) * 1000
                     fen = analysis_fen(status, tracker.board.turn, orientation.black)
                     analyzer.submit(fen, board=tracker.board, fresh_until=captured_at + MAX_FRAME_AGE)
                     publish(status, unknown)
-                    if tracker.synced and save_recognizer:
+                    if tracker.synced and tracker.terminal is None and status.fen and save_recognizer:
                         save_recognizer = False
                         try:
                             recognizer.save(profile)

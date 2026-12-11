@@ -73,12 +73,21 @@ class PositionTracker:
     def __init__(self):
         self.board = chess.Board()
         self.synced = False
-        self.finished = False
+        self.terminal = None
         self.last_observed = -float("inf")
         self.pending = None
         self.pending_since = 0.0
         self.rejected = None
         self.result = Tracking("Show the standard starting position")
+
+    @property
+    def can_start_new_game(self):
+        # Standard chess cannot return to its starting placement after a pawn
+        # leaves its home rank or a capture reduces the number of pieces.
+        return self.terminal is not None or (
+            self.synced and (self.board.pawns != (chess.BB_RANK_2 | chess.BB_RANK_7)
+                             or self.board.occupied.bit_count() < 32)
+        )
 
     def invalidate(self, message):
         self.pending = None
@@ -92,18 +101,27 @@ class PositionTracker:
 
         if unknown or "?" in placement:
             return self.invalidate("Waiting for a clear board")
-        opening = WHITE_OPENINGS.get(placement) if black and not self.synced else None
-        if not self.synced and placement != chess.STARTING_BOARD_FEN and opening is None:
-            return self.invalidate("Show the standard starting position")
-
         if motion:
             return self.invalidate("Waiting for board motion to stop")
 
         current = self.board.board_fen()
-        if self.finished and placement != current:
-            return self.invalidate("Game finished · select the region again for a new game")
-        if self.synced and placement == current and self.result.fen:
+        initial = placement == chess.STARTING_BOARD_FEN
+        opening = WHITE_OPENINGS.get(placement) if black and (not self.synced or self.terminal) else None
+        new_game = self.synced and ((initial and current != placement and self.can_start_new_game)
+                                    or (opening is not None and self.terminal is not None))
+        if self.terminal:
+            if placement == current:
+                self.pending = None
+                self.result = self.terminal
+                return self.result
+            if not new_game:
+                return self.invalidate("Game complete · waiting for the next starting position")
+        elif not self.synced and not initial and opening is None:
+            return self.invalidate("Waiting for the starting position")
+        elif self.synced and placement == current and self.result.fen:
+            self.pending = None
             return self.result
+
         if placement != self.pending:
             self.pending = placement
             self.pending_since = captured_at
@@ -112,15 +130,16 @@ class PositionTracker:
         if captured_at - self.pending_since < SETTLE_SECONDS:
             return self.result
 
+        if opening is not None and opening.uci() != confirmed_opening:
+            san = chess.Board().san(opening)
+            self.result = Tracking(f"Confirm the move list contains only 1. {san}", opening_move=opening.uci())
+            return self.result
+        if new_game:
+            self.board.reset()
+            self.terminal = None
         if opening is not None:
-            uci = opening.uci()
-            if uci != confirmed_opening:
-                san = self.board.san(opening)
-                self.result = Tracking(f"Confirm the move list contains only 1. {san}", opening_move=uci)
-                return self.result
             self.board.push(opening)
-
-        if self.synced and placement != current:
+        elif self.synced and not new_game and placement != current:
             if placement != self.rejected:
                 path = matching_path(self.board, placement)
                 if path is None:
@@ -129,7 +148,7 @@ class PositionTracker:
                     for move in path:
                         self.board.push(move)
             if placement == self.rejected:
-                self.result = Tracking("Uncertain position · return to the tracked board or reset at a new game")
+                self.result = Tracking("Uncertain position · waiting for a verified position or a new game")
                 return self.result
 
         self.synced = True
@@ -145,6 +164,10 @@ class PositionTracker:
         else:
             suffix = " · check" if self.board.is_check() else ""
             message = f"{turn} to move · last move {last}{suffix}"
-        self.finished = outcome is not None
-        self.result = Tracking(message, self.board.fen(en_passant="fen"), self.finished)
+        self.result = Tracking(message, self.board.fen(en_passant="fen"), outcome is not None)
+        if outcome:
+            # Keep the verified terminal FEN for display, but release the
+            # preceding move history. Repetition outcomes are already recorded.
+            self.terminal = self.result
+            self.board.clear_stack()
         return self.result

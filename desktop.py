@@ -1,7 +1,7 @@
 """Qt selector, control window and click-through move overlay."""
 import sys
 
-from PySide6.QtCore import QCoreApplication, QPoint, QRect, Qt, QTimer, Signal
+from PySide6.QtCore import QCoreApplication, QPoint, QRect, QSettings, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QCursor, QPainter, QRegion
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
@@ -120,9 +120,33 @@ class Selector(QWidget):
         self.callback(region)
 
 
+def supported_screen():
+    screens = QApplication.screens()
+    if len(screens) == 1 and screens[0].devicePixelRatio() == 1:
+        return screens[0]
+    return None
+
+
+def saved_region(settings, screen):
+    if screen is None or settings.value("capture/screen") != screen.name():
+        return None
+    if settings.value("capture/size") != screen.size():
+        return None
+    region = settings.value("capture/region")
+    if not isinstance(region, QRect) or not region.isValid() or min(region.width(), region.height()) <= 20:
+        return None
+    region = region.translated(screen.geometry().topLeft())
+    return region if screen.geometry().contains(region) else None
+
+
 class ChessLens(QWidget):
-    def __init__(self):
+    def __init__(self, *, settings=None):
         super().__init__()
+        self.settings = settings if settings is not None else QSettings("ChessLens", "ChessLens")
+        self.saved_selection = saved_region(self.settings, supported_screen())
+        self.selection = None
+        self.selection_screen = None
+        self.selection_needs_save = False
         self.overlay = None
         self.aligned = False
         self.opening_status = None
@@ -190,6 +214,8 @@ class ChessLens(QWidget):
         if self.command_server.listen(SOCKET_NAME):
             self.command_server.newConnection.connect(self.handle_local_connection)
             self.hotkey.start()
+            if self.saved_selection is not None:
+                QTimer.singleShot(0, self, self.restore_capture)
         else:
             self.shortcut_status.setText("Shortcut is managed by the existing ChessLens instance")
 
@@ -212,6 +238,11 @@ class ChessLens(QWidget):
     def set_controls(self, active):
         self.analysis_button.setEnabled(active)
 
+    def restore_capture(self):
+        if self.worker is None and self.selector is None and not self.closing:
+            self.saved_selection = saved_region(self.settings, supported_screen())
+            self.start_capture(self.saved_selection)
+
     def select_region(self):
         if self.worker is not None:
             self.reselecting = True
@@ -221,8 +252,8 @@ class ChessLens(QWidget):
             self.worker.requestInterruption()
             return
 
-        screen = QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()
-        if len(QApplication.screens()) != 1 or screen.devicePixelRatio() != 1:
+        screen = supported_screen()
+        if screen is None:
             self.status.setText("Board capture requires one monitor at 100% scaling")
             return
         self.select_button.setEnabled(True)
@@ -236,10 +267,23 @@ class ChessLens(QWidget):
         self.selector = None
         self.show()
         if region is None:
-            self.status.setText("Select the board to begin")
+            if self.saved_selection is not None:
+                self.restore_capture()
+            else:
+                self.status.setText("Select the board to begin")
             return
+        self.start_capture(region, save=True)
 
-        screen = QApplication.primaryScreen().geometry()
+    def start_capture(self, region, *, save=False):
+        screen = supported_screen()
+        if region is None or screen is None or not screen.geometry().contains(region):
+            self.status.setText("Select the board on the current monitor")
+            self.set_controls(False)
+            return
+        self.selection = QRect(region)
+        self.selection_screen = screen
+        self.selection_needs_save = save
+        screen = screen.geometry()
         if self.frameGeometry().intersects(region):
             for point in (screen.topLeft(), QPoint(region.right() + 16, screen.top()),
                           QPoint(screen.left(), region.bottom() + 16), screen.bottomRight() - self.rect().bottomRight()):
@@ -258,6 +302,7 @@ class ChessLens(QWidget):
         self.worker.engine_report.connect(self.engine_report)
         self.worker.capture_ended.connect(self.capture_ended)
         self.worker.finished.connect(self.capture_finished)
+        self.worker.set_analysis_enabled(self.enabled)
         self.worker.start()
         self.set_controls(True)
 
@@ -267,8 +312,15 @@ class ChessLens(QWidget):
         self.aligned = bounds is not None
         self.overlay.set_move(None)
         if self.aligned:
-            screen = QApplication.primaryScreen().geometry()
-            self.overlay.setGeometry(QRect(*bounds).translated(screen.topLeft()))
+            screen = self.selection_screen
+            self.overlay.setGeometry(QRect(*bounds).translated(screen.geometry().topLeft()))
+            if self.selection_needs_save:
+                self.settings.setValue("capture/screen", screen.name())
+                self.settings.setValue("capture/size", screen.size())
+                self.settings.setValue("capture/region", self.selection.translated(-screen.geometry().topLeft()))
+                self.settings.sync()
+                self.saved_selection = QRect(self.selection)
+                self.selection_needs_save = False
 
     def capture_report(self, message):
         if self.sender() is self.worker:
@@ -280,6 +332,10 @@ class ChessLens(QWidget):
         if self.overlay is not None:
             if black is not None:
                 self.overlay.set_orientation(black)
+            if result.game_over:
+                self.overlay.set_move(None)
+        if result.fen:
+            self.declined_opening = None
         side = "" if black is None else ("Black · " if black else "White · ")
         suffix = f" · {unknown} uncertain" if unknown else ""
         self.details.setText(side + result.message + suffix)
@@ -322,7 +378,11 @@ class ChessLens(QWidget):
                 self.overlay.set_move(result.move if self.aligned else None)
 
     def toggle_analysis(self):
-        if self.closing or self.reselecting or self.worker is None or not self.worker.isRunning():
+        if self.closing or self.reselecting or self.selector is not None:
+            return
+        if self.worker is None and self.saved_selection is not None:
+            self.restore_capture()
+        if self.worker is None or not self.worker.isRunning():
             return
         if self.enabled:
             self.stop_analysis()
@@ -363,8 +423,10 @@ class ChessLens(QWidget):
             self.overlay.close()
             self.overlay.deleteLater()
             self.overlay = None
-        self.set_controls(False)
+        self.set_controls(self.saved_selection is not None)
         self.details.setText("No shared board")
+        if self.saved_selection is not None and not self.reselecting and not self.closing:
+            self.status.setText("Use Start Analysis to share the saved region again")
         if self.reselecting and not self.closing:
             self.reselecting = False
             self.select_region()
