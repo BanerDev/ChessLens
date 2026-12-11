@@ -1,0 +1,40 @@
+# Local environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+build/
+dist/
+
+# Screen captures, generated calibration and local runtime data
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.bmp
+*.npy
+*.mp4
+*.mkv
+screenshots/
+recordings/
+*.log
+*.tmp
+engine/
+
+# Local backups and configuration
+*.bak
+*.backup*
+*.stage[0-9]*.py
+*.pre-*
+capture.x11.py
+.env
+.env.*
+*.pem
+*.key
+*.p12
+secrets/
+credentials.json
