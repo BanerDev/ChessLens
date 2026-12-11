@@ -1,5 +1,6 @@
 """Frame transport and orchestration for a single selected board."""
 from pathlib import Path
+import json
 import math
 import os
 import select
@@ -14,6 +15,7 @@ from PySide6.QtCore import QThread, Signal
 
 from game_review import GameReview, ReviewSelection, ReviewTracker
 from practice_engine import PracticeEngine
+from screen_moves import ScreenHistory
 from recognition import (BoardRecognizer, Orientation, calibration_is_black,
                          remove_overlay_tints, screen_square, OVERLAY_BGR,
                          START_POSITION, to_placement)
@@ -125,7 +127,11 @@ class CaptureWorker(QThread):
         stream = FrameStream(screen_review=self.screen_review)
         screen_data = b""
         screen_selection = None
-        screen_status = "Reading the completed game's move list"
+        screen_history = None
+        last_bot_positions = None
+        bot_since = 0.0
+        bot_checked = False
+        screen_status = "Reading the on-screen move list"
         tracker = PositionTracker()
         orientation = Orientation()
         current_review = None
@@ -218,14 +224,56 @@ class CaptureWorker(QThread):
                 if self.screen_review and stream.review_data != screen_data:
                     screen_data = stream.review_data
                     screen_selection = None
-                    screen_status = "Reading the completed game's move list"
-                    if screen_data.startswith(b"+"):
+                    screen_history = None
+                    last_bot_positions = None
+                    bot_checked = False
+                    screen_status = "Reading the on-screen move list"
+                    if screen_data[:1] in (b"+", b"*"):
                         try:
-                            screen_selection = ReviewSelection(GameReview(screen_data[1:].decode()), None)
+                            if screen_data.startswith(b"*"):
+                                screen_history = ScreenHistory("*", json.loads(screen_data[1:]))
+                            else:
+                                screen_selection = ReviewSelection(GameReview(screen_data[1:].decode()), None)
                         except ValueError:
                             screen_status = "The move list could not be verified."
                     elif screen_data:
                         screen_status = screen_data.decode(errors="replace")
+
+                grid_missing_since = None
+                if bounds != background_bounds:
+                    background_bounds = bounds
+                    clean_backgrounds.fill(np.nan)
+                if bounds != board_bounds:
+                    board_bounds = bounds
+                    last_bot_positions = None
+                    analyzer.submit(None)
+                    invalidate("Waiting for the aligned board to settle")
+                    pending_calibration = None
+                    self.board_bounds.emit(bounds)
+
+                started = time.perf_counter()
+                frame = remove_overlay_tints(frame, self.visible_highlights(captured_at),
+                                             clean_backgrounds=clean_backgrounds)
+                squares = recognizer.scan(frame) if recognizer is not None else None
+                if screen_history is not None and screen_selection is None and squares is not None:
+                    # Resolve OCR alternatives against two stable observations of
+                    # the independent board rather than guessing a rank or piece.
+                    if "?" in squares or recognizer.motion:
+                        last_bot_positions = None
+                    else:
+                        placements = orientation.placements_for(squares)
+                        if placements != last_bot_positions:
+                            last_bot_positions = placements
+                            bot_since = captured_at
+                            bot_checked = False
+                        elif not bot_checked and captured_at - bot_since >= SETTLE_SECONDS:
+                            bot_checked = True
+                            try:
+                                pgn = screen_history.to_pgn(placements)
+                                game = GameReview(pgn, bot_game=True)
+                                screen_selection = ReviewSelection(game, len(game.moves), True)
+                            except ValueError as error:
+                                screen_status = str(error)
 
                 with self.control:
                     manual_review = self.review
@@ -240,22 +288,6 @@ class CaptureWorker(QThread):
                     publish(Tracking("Review · waiting for the selected board" if current_review
                                      else "Waiting for the board"))
 
-                grid_missing_since = None
-                if bounds != background_bounds:
-                    background_bounds = bounds
-                    clean_backgrounds.fill(np.nan)
-                if bounds != board_bounds:
-                    board_bounds = bounds
-                    analyzer.submit(None)
-                    invalidate("Waiting for the aligned board to settle")
-                    pending_calibration = None
-                    self.board_bounds.emit(bounds)
-
-                started = time.perf_counter()
-                frame = remove_overlay_tints(frame, self.visible_highlights(captured_at),
-                                             clean_backgrounds=clean_backgrounds)
-
-                squares = recognizer.scan(frame) if recognizer is not None else None
                 opening_side = None
                 new_game_visible = (tracker.can_start_new_game and squares is not None
                                     and orientation.opening_visible(squares, include_first_move=tracker.terminal is not None))
@@ -301,8 +333,11 @@ class CaptureWorker(QThread):
                             orientation.placements_for(squares), captured_at=captured_at,
                             motion=recognizer.motion
                         )
-                        fen = status.fen if not status.game_over else None
                         board = review_tracker.board
+                        if current_review.bot_game and board is not None:
+                            fen = analysis_fen(status, board.turn, orientation.black)
+                        else:
+                            fen = status.fen if not status.game_over else None
                     else:
                         placement = orientation.canonical(squares, tracker.board.board_fen(),
                                                           opening_side=opening_side, new_game=new_game_visible)

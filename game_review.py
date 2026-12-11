@@ -26,7 +26,7 @@ class CompletedGameBuilder(chess.pgn.GameBuilder):
 
 
 class GameReview:
-    def __init__(self, text):
+    def __init__(self, text, *, bot_game=False):
         stream = StringIO(text.lstrip("\ufeff"))
         builder = CompletedGameBuilder()
 
@@ -36,7 +36,8 @@ class GameReview:
         game = chess.pgn.read_game(stream, Visitor=visitor)
         if game is None or game.errors or chess.pgn.read_game(stream, Visitor=chess.pgn.SkipVisitor) is not None:
             raise ValueError("Choose a valid PGN containing one complete game.")
-        if builder.movetext_result not in COMPLETED_RESULTS or game.headers.get("Result") != builder.movetext_result:
+        results = COMPLETED_RESULTS | {"*"} if bot_game else COMPLETED_RESULTS
+        if builder.movetext_result not in results or game.headers.get("Result") != builder.movetext_result:
             raise ValueError("The PGN must record a completed game and a consistent result.")
 
         self.initial = game.board()
@@ -70,6 +71,7 @@ class GameReview:
 class ReviewSelection:
     game: GameReview
     ply: int | None
+    bot_game: bool = False
 
 
 class ReviewTracker:
@@ -111,5 +113,6 @@ class ReviewTracker:
         turn = "White" if self.board.turn else "Black"
         label = self.selection.game.labels[ply]
         terminal = self.board.is_game_over()
-        message = f"Review · {label} · " + ("game over" if terminal else f"{turn} to move")
+        mode = "Bot game" if self.selection.bot_game else "Review"
+        message = f"{mode} · {label} · " + ("game over" if terminal else f"{turn} to move")
         return Tracking(message, self.board.fen(en_passant="fen"), terminal), black

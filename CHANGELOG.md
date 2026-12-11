@@ -2,7 +2,7 @@
 
 ## Unreleased · v1.0 stability repair
 
-- Start Analysis defaults to full-monitor review. It reads visible completed-game move lists locally and verifies the result and reconstructed board before requesting analysis.
+- Start Analysis defaults to full-monitor review. It reads completed-game move lists and verified Chess.com Play Bots pages locally, and checks the reconstructed position against the board before requesting analysis. OCR rank alternatives are checked against the rendered digits and ruled out by legal replay.
 
 - Refine rough selections against the native 8 × 8 grid before recognition. Share those bounds with the click-through overlay.
 - Require initial orientation to agree with visible piece colours. Allow Black to attach after a unique first White move once the user verifies the actual move list.

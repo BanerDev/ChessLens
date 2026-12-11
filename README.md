@@ -2,13 +2,13 @@
 
 ChessLens analyses an offline chess board visible on your KDE desktop. It uses local screen capture, calibrated piece recognition and Stockfish. Use it for offline chess, position analysis and practice or bot games that explicitly permit assistance.
 
-## Scan a completed Chess.com game
+## Scan a Chess.com review or bot game
 
-1. Open the finished game with the move list visible from move 1 through the result. Dismiss any popup covering the board.
+1. Open **Play Bots** with the browser address and move list visible, or open a finished game with the move list visible from move 1 through the result. Dismiss any popup covering the board.
 2. Click **Start Analysis** and share the full monitor when KDE prompts. ChessLens minimizes its controls, finds the grid, reads the move list and checks the reconstructed position against the board.
 3. Use **Ctrl+Alt+A** to toggle analysis. If history is ambiguous, try the PGN fallback below.
 
-Screen review runs Tesseract locally and needs its English or Afrikaans language data. It requires a readable two-column move list and a saved calibration for the board theme. To calibrate a new theme, briefly show its standard starting board. The scanner requires a completed-game result in the visible list. [Chess.com Fair Play Policy](https://www.chess.com/legal/fair-play)
+Screen review runs Tesseract locally and needs its English or Afrikaans language data. It requires a readable two-column move list and a saved calibration for the board theme. To calibrate a new theme, briefly show its standard starting board. The scanner checks for the Chess.com computer-game address and the Play Bots heading before using an unfinished move list. It verifies the latest bot-game position against the board and shows a move on the player’s turn. Other screen reviews require a completed-game result. [Chess.com Fair Play Policy](https://www.chess.com/legal/fair-play)
 
 ## Practice using a selected region on KDE Wayland
 

@@ -19,11 +19,12 @@ def run(region, *, screen_review=False):
     os.environ["QT_MEDIA_BACKEND"] = "ffmpeg"
 
     import hashlib
+    import json
     import subprocess
     import cv2
     import numpy as np
     from board_alignment import find_board, grid_intact
-    from screen_moves import move_panel, ocr_config, read_panel, ScreenHistory
+    from screen_moves import bot_markers, is_bot_game, move_panel, ocr_config, read_panel, ScreenHistory
     from PySide6.QtCore import QTimer
     from PySide6.QtGui import QImage
     from PySide6.QtMultimedia import QMediaCaptureSession, QScreenCapture, QVideoSink
@@ -75,13 +76,15 @@ def run(region, *, screen_review=False):
             reading = (None, b"Install Tesseract and a language pack for screen review.")
             return
         while True:
-            key, panel = scans.get()
+            key, panel, markers = scans.get()
             try:
-                result, rows = read_panel(panel, binary=binary, language=language)
-                pgn = ScreenHistory(result, rows).to_pgn().encode("utf-8")
-                if len(pgn) >= REVIEW_BYTES:
+                bot_game = is_bot_game(markers, binary, language)
+                result, rows = read_panel(panel, binary=binary, language=language, bot_game=bot_game)
+                payload = (b"*" + json.dumps(rows, separators=(",", ":")).encode("utf-8")
+                           if result == "*" else b"+" + ScreenHistory(result, rows).to_pgn().encode("utf-8"))
+                if len(payload) > REVIEW_BYTES:
                     raise ValueError("The move list is too long for screen review.")
-                reading = (key, b"+" + pgn)
+                reading = (key, payload)
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 reading = (key, str(error).encode("utf-8")[:REVIEW_BYTES])
 
@@ -140,7 +143,11 @@ def run(region, *, screen_review=False):
         metadata = b""
         if screen_review:
             panel = move_panel(matrix, aligned)
-            key = hashlib.blake2s(panel.tobytes()).digest()
+            markers = bot_markers(matrix, aligned)
+            fingerprint = hashlib.blake2s(panel.tobytes())
+            for marker in markers:
+                fingerprint.update(marker.tobytes())
+            key = fingerprint.digest()
             if key != visible_panel:
                 visible_panel = key
                 stable_since = started
@@ -149,7 +156,7 @@ def run(region, *, screen_review=False):
                 metadata = latest[1]
             else:
                 if key != queued_scan and started - stable_since >= 0.35 and not scans.full():
-                    scans.put_nowait((key, panel.copy()))
+                    scans.put_nowait((key, panel.copy(), tuple(marker.copy() for marker in markers)))
                     queued_scan = key
                 if latest is not None and latest[0] == key:
                     metadata = latest[1]
