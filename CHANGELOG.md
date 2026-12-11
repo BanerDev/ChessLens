@@ -7,6 +7,7 @@
 - Distinguish foreground movement from board background changes. Continue to suppress analysis while the board or history is uncertain.
 - Added native-size alignment and opening regressions, including an opt-in replay of the user’s captured Black-side board.
 - Remember the verified selection across restarts. Detect a verified new game in the same capture session, release completed move history, and preserve the analysis toggle. Recover a shifted or resized grid within the saved area.
+- Remove ChessLens’s highlight tint over a practice board’s last-move colour without losing the underlying piece or restarting analysis.
 
 ## v1.0 · 2026-12-11
 

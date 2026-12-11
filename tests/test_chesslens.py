@@ -103,6 +103,37 @@ class RecognitionTests(unittest.TestCase):
                 self.assertFalse(recognizer.motion)
         self.assertIs(remove_overlay_tints(clean, expected), clean)
 
+    def test_overlay_over_site_move_colours_preserves_the_current_piece(self):
+        board = chess.Board()
+        board.push_san("e4")
+        board.push_san("d5")
+        clean = synthetic_board(board)
+        recognizer = BoardRecognizer(synthetic_board(chess.Board()))
+        tile = clean[192:256, 192:256]
+        tile[(tile == tile[0, 0]).all(axis=2)] = (70, 190, 200)
+        expected = ((4, 4, OVERLAY_BGR[0]), (3, 3, OVERLAY_BGR[1]))
+        backgrounds = np.full((8, 8, 3), np.nan)
+        self.assertIs(remove_overlay_tints(clean, clean_backgrounds=backgrounds), clean)
+        tinted = clean.copy()
+        for row, column, colour in expected:
+            tile = tinted[row * 64:(row + 1) * 64, column * 64:(column + 1) * 64]
+            tile[:] = np.rint(tile * 0.7 + np.array(colour) * 0.3)
+
+        self.assertNotEqual(recognizer.read(remove_overlay_tints(tinted, expected))[0], board.board_fen())
+        corrected = remove_overlay_tints(tinted, expected, clean_backgrounds=backgrounds)
+        self.assertEqual(recognizer.read(corrected), (board.board_fen(), 0))
+        self.assertLessEqual(cv2.absdiff(corrected, clean).max(), 1)
+
+        # Current pixels must still reflect a physical move, even while the
+        # previous recommendation is visible for a few capture frames.
+        board.push_san("exd5")
+        after = synthetic_board(board)
+        for row, column, colour in expected:
+            tile = after[row * 64:(row + 1) * 64, column * 64:(column + 1) * 64]
+            tile[:] = np.rint(tile * 0.7 + np.array(colour) * 0.3)
+        corrected = remove_overlay_tints(after, expected, clean_backgrounds=backgrounds)
+        self.assertEqual(recognizer.read(corrected), (board.board_fen(), 0))
+
     def test_fading_previous_highlight_on_a_reused_square(self):
         clean = synthetic_board(chess.Board())
         tinted = clean.copy()

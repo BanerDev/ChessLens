@@ -119,6 +119,8 @@ class CaptureWorker(QThread):
         save_recognizer = False
         last_timestamp = -float("inf")
         board_bounds = None
+        clean_backgrounds = np.full((8, 8, 3), np.nan)
+        background_bounds = None
         expired = False
         grid_missing_since = None
         last_status = None
@@ -191,6 +193,9 @@ class CaptureWorker(QThread):
                     publish(tracker.invalidate("Waiting for a clear 8 × 8 grid"))
                     continue
                 grid_missing_since = None
+                if bounds != background_bounds:
+                    background_bounds = bounds
+                    clean_backgrounds.fill(np.nan)
                 if bounds != board_bounds:
                     board_bounds = bounds
                     analyzer.submit(None)
@@ -199,7 +204,8 @@ class CaptureWorker(QThread):
                     self.board_bounds.emit(bounds)
 
                 started = time.perf_counter()
-                frame = remove_overlay_tints(frame, self.visible_highlights(captured_at))
+                frame = remove_overlay_tints(frame, self.visible_highlights(captured_at),
+                                             clean_backgrounds=clean_backgrounds)
 
                 squares = recognizer.scan(frame) if recognizer is not None else None
                 opening_side = None

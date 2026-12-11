@@ -58,29 +58,45 @@ def screen_square(square, black=False):
     return (7 - row, 7 - column) if black else (row, column)
 
 
-def remove_overlay_tints(frame, expected=()):
-    if not expected:
+def remove_overlay_tints(frame, expected=(), *, clean_backgrounds=None):
+    """Invert visible highlights using recent unobscured square colours when available."""
+    if not expected and clean_backgrounds is None:
         return frame
     tiles = tiles_of(frame)
-    # Estimate the tile background from corners. KWin can fade windows, so the
-    # captured alpha is estimated from each known highlight, including fade-out.
     corners = np.stack([tiles[:, :, y, x] for y in (8, 55) for x in (8, 55)], axis=2)
     background = np.median(corners, axis=2)
+    if clean_backgrounds is not None:
+        # Keep the last background seen without a matching ChessLens overlay.
+        # A site may be tinting this square itself, e.g. to show its last move.
+        visible = np.full((8, 8), True)
+        for row, column, _ in expected:
+            visible[row, column] = False
+        clean_backgrounds[visible] = background[visible]
+    if not expected:
+        return frame
+
     bases = np.median(background[LIGHT_TILES], axis=0), np.median(background[~LIGHT_TILES], axis=0)
     tints = {}
     for row, column, colour in expected:
-        base = bases[0 if LIGHT_TILES[row, column] else 1]
-        direction = np.asarray(colour) - base
-        delta = background[row, column] - base
-        magnitude = direction @ direction
-        if magnitude < 1:
+        board_base = bases[0 if LIGHT_TILES[row, column] else 1]
+        current = background[row, column]
+        recent = clean_backgrounds[row, column] if clean_backgrounds is not None else None
+        reference = (recent, board_base) if recent is not None and np.isfinite(recent).all() else (board_base,)
+        if np.max(np.abs(current - reference[0])) <= 2:
             continue
-        alpha = (delta @ direction) / magnitude
-        if not 0.008 <= alpha <= (OVERLAY_ALPHA + 8) / 255:
-            continue
-        error = float(np.max(np.abs(delta - alpha * direction)))
-        if error <= 4 and ((row, column) not in tints or error < tints[row, column][0]):
-            tints[row, column] = (error, alpha, colour)
+        rgb = np.asarray(colour)
+        for base in reference:
+            direction = rgb - base
+            delta = current - base
+            magnitude = direction @ direction
+            if magnitude < 1:
+                continue
+            alpha = (delta @ direction) / magnitude
+            if not 0.008 <= alpha <= (OVERLAY_ALPHA + 8) / 255:
+                continue
+            error = float(np.max(np.abs(delta - alpha * direction)))
+            if error <= 4 and ((row, column) not in tints or error < tints[row, column][0]):
+                tints[row, column] = (error, alpha, rgb)
     if not tints:
         return frame
 
@@ -88,7 +104,7 @@ def remove_overlay_tints(frame, expected=()):
     output = tiles_of(corrected)
     for (row, column), (_, alpha, colour) in tints.items():
         output[row, column] = np.clip(np.rint(
-            (tiles[row, column].astype(np.float32) - alpha * np.asarray(colour)) / (1 - alpha)
+            (tiles[row, column].astype(np.float32) - alpha * colour) / (1 - alpha)
         ), 0, 255).astype(np.uint8)
     return corrected
 

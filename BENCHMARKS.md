@@ -88,3 +88,9 @@ The alignment regression also covers sizes 352, 512, 799, 1216 and 1217, checkin
 ## Consecutive games in one KDE capture session
 
 A live replay on HDMI-A-1 used the practice-board appearance from the earlier capture. ChessLens completed a White-view game and a Black-view game, a total of 13 verified positions, with one screen-sharing approval and one capture worker. Both games reached checkmate and cleared the overlay. The board moved from (700, 165) to (1010, 320) and shrank from 896 × 896 to 640 × 640 inside the same saved selection. Before the second game's first move, analysis was paused. It was re-enabled on Black's turn from the already verified FEN. The automated control-window test checks the same path, temporary grid loss and recovery, and reuses one engine. Separate tests reopen the saved selection from Qt settings.
+
+## Mid-game highlight regression
+
+A live Black-side practice trace reproduced repeated loss of the recommendation after `Kxd8` was highlighted. The destination was already coloured by the practice board's last-move marker. The previous tint correction used only the standard checkerboard colour and left the ChessLens overlay in the recognition input, making the queen on d8 look absent or uncertain. The correction now estimates opacity using the last unobscured background of that square, and applies the inverse transform to the current frame.
+
+An offline replay used 77 verified positions from that live trace and the previously captured piece appearance. Across 114 frames with highlights rendered at three fade levels, the previous processing misread 24 and the corrected processing misread zero. A separate complete-game replay in both orientations deliberately overlapped ChessLens highlights with last-move colours. It reduced misreads from 39 to zero across 45 overlap frames.
