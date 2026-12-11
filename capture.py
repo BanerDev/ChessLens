@@ -1,272 +1,248 @@
-
+"""Frame transport and orchestration for a single selected board."""
+from pathlib import Path
+import math
 import os
-import sys
-import time
-import struct
 import select
 import subprocess
+import sys
+from threading import Lock
+import time
 
-import cv2
 import numpy as np
-
-from pathlib import Path
-from threading import Event
 from PySide6.QtCore import QThread, Signal
-from recognition import BoardRecognizer, extract_features
-from tracker import PositionTracker
+
 from practice_engine import PracticeEngine
+from recognition import (BoardRecognizer, Orientation, calibration_is_black,
+                         remove_overlay_tints, screen_square, OVERLAY_BGR,
+                         START_POSITION, to_placement)
+from tracker import PositionTracker, SETTLE_SECONDS, Tracking
+from wayland_capture import BOARD_PIXELS, HEADER, MAX_FRAME_AGE, PACKET_BYTES
+
+ROOT = Path(__file__).resolve().parent
+
+
+class FrameStream:
+    def __init__(self):
+        self.buffer = bytearray()
+
+    def receive(self, chunk):
+        """Decode the newest complete packet, preserving a partial tail."""
+        self.buffer.extend(chunk)
+        count = len(self.buffer) // PACKET_BYTES
+        if not count:
+            return None, 0
+        offset = (count - 1) * PACKET_BYTES
+        packet = bytes(self.buffer[offset:offset + PACKET_BYTES])
+        del self.buffer[:count * PACKET_BYTES]
+        timestamp, prep_ms = HEADER.unpack_from(packet)
+        frame = np.frombuffer(packet, dtype=np.uint8, offset=HEADER.size)
+        return (timestamp, prep_ms, frame.reshape(BOARD_PIXELS, BOARD_PIXELS, 3)), count
 
 
 class CaptureWorker(QThread):
     report = Signal(str)
-    board_report = Signal(str)
-    engine_report = Signal(str)
+    board_report = Signal(object, object, int)
+    engine_report = Signal(object)
 
     def __init__(self, region):
         super().__init__()
         self.region = region
-        self.calibration_requested = Event()
-        self.analysis_enabled = Event()
+        self.pending_reset = None
+        self.analysis_enabled = False
+        self.analyzer = None
+        self.control = Lock()
+        self.overlay_current = ()
+        self.overlay_recent = {}
 
     def set_analysis_enabled(self, enabled):
-        if enabled:
-            self.analysis_enabled.set()
-        else:
-            self.analysis_enabled.clear()
+        with self.control:
+            self.analysis_enabled = enabled
+            if self.analyzer is not None:
+                self.analyzer.set_enabled(enabled)
+
+    def result_is_current(self, result):
+        with self.control:
+            return self.analyzer is not None and self.analyzer.is_current(result)
+
+    def reset_position(self, *, calibrate=False):
+        with self.control:
+            if self.analyzer is not None:
+                self.analyzer.submit(None)
+            self.pending_reset = calibrate
+
+    def set_overlay_move(self, move, black):
+        with self.control:
+            until = time.monotonic() + MAX_FRAME_AGE + 0.35
+            for highlight in self.overlay_current:
+                self.overlay_recent[highlight] = until
+            self.overlay_current = (
+                tuple((*screen_square(square, black), colour)
+                      for square, colour in zip((move[:2], move[2:4]), OVERLAY_BGR))
+                if move else ()
+            )
+
+    def visible_highlights(self, captured_at):
+        with self.control:
+            self.overlay_recent = {
+                highlight: until for highlight, until in self.overlay_recent.items()
+                if captured_at <= until
+            }
+            current_tiles = {highlight[:2] for highlight in self.overlay_current}
+            recent = tuple(highlight for highlight in self.overlay_recent
+                           if highlight[:2] not in current_tiles)
+            return self.overlay_current + recent
 
     def run(self):
         process = None
+        profile = ROOT / "piece_templates.npy"
         recognizer = None
-        profile = Path(__file__).with_name("piece_templates.npy")
-
         if profile.exists():
             try:
                 recognizer = BoardRecognizer.load(profile)
-                self.board_report.emit("Saved calibration loaded")
-            except (ValueError, OSError) as error:
-                self.board_report.emit(str(error))
+            except (ValueError, OSError, EOFError) as error:
+                self.report.emit(f"Saved calibration unavailable · {error}")
 
-        previous = None
-        last_frame = None
-        buffer = bytearray()
-
-        packet_size = 4 + 512 * 512 * 3
-
-        timings = []
-        received = 0
-        changed_frames = 0
-        started = time.perf_counter()
-        next_recognition = 0
+        stream = FrameStream()
         tracker = PositionTracker()
-        current_fen = None
+        orientation = Orientation()
+        calibration_since = None
+        calibration = False
+        pending_calibration = None
+        last_timestamp = -float("inf")
+        expired = False
+        last_status = None
+        last_stats = time.monotonic()
+        measurements = []
+        received = 0
         analyzer = PracticeEngine(self.engine_report.emit)
-        last_uncertain = None
-        dirty = False
+        with self.control:
+            self.analyzer = analyzer
+            analyzer.set_enabled(self.analysis_enabled)
+
+        def publish(status, unknown=0):
+            nonlocal last_status
+            details = (status, orientation.black, unknown)
+            if details != last_status:
+                last_status = details
+                self.board_report.emit(*details)
 
         try:
-            environment = os.environ.copy()
-            environment["QT_QPA_PLATFORM"] = "wayland"
-            environment["QT_MEDIA_BACKEND"] = "ffmpeg"
-
             process = subprocess.Popen(
-                [
-                    sys.executable,
-                    str(Path(__file__).with_name("wayland_capture.py")),
-                    *map(str, self.region)
-                ],
+                [sys.executable, str(ROOT / "ChessLens.py"), "--capture-helper", *map(str, self.region)],
                 stdout=subprocess.PIPE,
-                env=environment
             )
-
             fd = process.stdout.fileno()
-
-            self.report.emit("Waiting for screen sharing...")
+            self.report.emit("Share the selected monitor in KDE")
+            publish(Tracking("Show the starting board" if recognizer else "Show the starting board, then select Calibrate"))
 
             while not self.isInterruptionRequested():
+                ready, _, _ = select.select([fd], [], [], 0.025)
+                now = time.monotonic()
+                with self.control:
+                    reset, self.pending_reset = self.pending_reset, None
+                if reset is not None:
+                    calibration = reset
+                    tracker = PositionTracker()
+                    orientation = Orientation()
+                    last_status = None
+                    pending_calibration = None
+                    calibration_since = None
+                    publish(Tracking("Calibrating starting board…" if calibration else "Show the starting board"))
 
-                ready, _, _ = select.select([fd], [], [], 0.05)
+                if not ready:
+                    if last_timestamp != -float("inf") and now - last_timestamp > MAX_FRAME_AGE and not expired:
+                        expired = True
+                        analyzer.submit(None)
+                        publish(tracker.invalidate("Capture stalled · waiting for fresh frames"))
+                    continue
 
-                if ready:
-                    chunk = os.read(fd, 1048576)
+                chunk = os.read(fd, 1_048_576)
+                if not chunk:
+                    break
+                decoded, count = stream.receive(chunk)
+                if decoded is None:
+                    continue
+                captured_at, prep_ms, frame = decoded
+                received += count
+                now = time.monotonic()
+                age = now - captured_at
+                if not math.isfinite(captured_at) or not 0 <= age <= MAX_FRAME_AGE or captured_at <= last_timestamp:
+                    analyzer.submit(None)
+                    publish(tracker.invalidate("Waiting for fresh frames"))
+                    continue
 
-                    if not chunk:
-                        self.report.emit("Capture stream closed")
-                        break
+                last_timestamp = captured_at
+                expired = False
+                started = time.perf_counter()
+                frame = remove_overlay_tints(frame, self.visible_highlights(captured_at))
 
-                    buffer.extend(chunk)
-
-                    count = len(buffer) // packet_size
-
-                    if count:
-                        offset = (count - 1) * packet_size
-
-                        packet = bytes(
-                            buffer[offset:offset + packet_size]
-                        )
-
-                        del buffer[:count * packet_size]
-
-                        prep_ms = struct.unpack_from(
-                            "<f", packet
-                        )[0]
-
-                        last_frame = np.frombuffer(
-                            packet, dtype=np.uint8, offset=4
-                        ).reshape(512, 512, 3)
-
-                        timings.append(prep_ms)
-                        received += count
-                        dirty = dirty or previous is None
-
-                        sample = (
-                            last_frame.reshape(8, 64, 8, 64, 3)
-                            .transpose(0, 2, 1, 3, 4)
-                            [:, :, 4:-4:4, 4:-4:4, :]
-                            .copy()
-                        )
-
-                        if previous is not None:
-                            difference = np.abs(
-                                sample.astype(np.int16)
-                                - previous.astype(np.int16)
-                            )
-
-                            if np.any(difference > 15):
-                                changed_frames += 1
-                                dirty = True
-
-                        previous = sample
-
-                if last_frame is not None:
-
-                    if self.calibration_requested.is_set():
-                        self.calibration_requested.clear()
-
-                        cv2.imwrite(
-                            "calibration_debug.png", last_frame
-                        )
-
+                if calibration:
+                    # The user confirms this is a standard starting board. Colour
+                    # distinguishes which side is at the top before labels exist.
+                    if pending_calibration is None:
                         try:
-                            candidate = BoardRecognizer(last_frame)
+                            pending_calibration = BoardRecognizer(frame, black=calibration_is_black(frame))
+                            calibration_since = captured_at
                         except ValueError as error:
-                            self.board_report.emit(str(error))
-                            continue
-
-                        variation = np.max(
-                            np.ptp(candidate.templates, axis=0)
-                        )
-
-                        print("Template variation:", variation)
-
-                        if variation > 0.05:
-                            recognizer = candidate
+                            publish(Tracking(str(error)))
+                    else:
+                        placement, unknown = pending_calibration.read(frame)
+                        if (unknown or pending_calibration.motion or placement not in
+                                (to_placement(START_POSITION), to_placement(START_POSITION[::-1]))):
+                            pending_calibration = None
+                        elif captured_at - calibration_since >= SETTLE_SECONDS:
+                            recognizer = pending_calibration
+                            calibration = False
                             try:
                                 recognizer.save(profile)
                             except OSError as error:
-                                print("Could not save calibration:", error)
-                            dirty = True
-                            self.board_report.emit(
-                                "Calibration complete"
-                            )
-                        else:
-                            self.board_report.emit(
-                                "Calibration failed"
-                            )
+                                self.report.emit(f"Calibration usable for this session · {error}")
 
-                    if recognizer and dirty and time.perf_counter() >= next_recognition:
-
-                        begun = time.perf_counter()
-
-                        placement, unknown = recognizer.read(
-                            last_frame
-                        )
-
-                        duration = (
-                            time.perf_counter() - begun
-                        ) * 1000
-
-                        tracking = tracker.observe(placement, unknown)
-
-                        current_fen = (
-                            tracker.board.fen()
-                            if tracking.startswith("Turn:")
-                            and unknown == 0
-                            and tracker.board.board_fen() == placement
-                            else None
-                        )
-
-                        self.board_report.emit(
-                            f"Placement: {placement}\n"
-                            f"Recognition: {duration:.2f} ms\n"
-                            f"Unknown squares: {unknown}\n"
-                            f"{tracking}"
-                        )
-
-                        if unknown and placement != last_uncertain:
-                            last_uncertain = placement
-
-                            cv2.imwrite("recognition_debug.png", last_frame)
-
-                            features = extract_features(last_frame)
-                            areas = features[:, ::2].mean(axis=1)
-
-                            squares = []
-
-                            for character in placement.replace("/", ""):
-                                if character.isdigit():
-                                    squares.extend(["."] * int(character))
-                                else:
-                                    squares.append(character)
-
-                            for index, piece in enumerate(squares):
-                                if piece == "?":
-                                    square = chr(97 + index % 8) + str(8 - index // 8)
-                                    print(f"Unknown {square}: foreground={areas[index]:.4f}")
-
-                            print("Saved recognition_debug.png")
-
-                        next_recognition = time.perf_counter() + (0.1 if unknown else 0.02)
-                        dirty = bool(unknown)
-
-                analyzer.submit(
-                    current_fen
-                    if self.analysis_enabled.is_set() and not dirty
-                    else None
-                )
-
-                elapsed = time.perf_counter() - started
-
-                if elapsed >= 1 and last_frame is not None:
-
-                    average = (
-                        np.mean(timings) if timings else 0
+                if recognizer is not None and not calibration:
+                    squares = recognizer.scan(frame)
+                    recognition_ms = (time.perf_counter() - started) * 1000
+                    unknown = int((squares == "?").sum())
+                    placement = orientation.canonical(squares, tracker.board.board_fen())
+                    start_tracking = time.perf_counter()
+                    status = (
+                        tracker.observe(placement, unknown, captured_at=captured_at, motion=recognizer.motion)
+                        if placement is not None else tracker.invalidate("Show a clear starting board to detect orientation")
                     )
+                    tracking_ms = (time.perf_counter() - start_tracking) * 1000
+                    fen = status.fen if tracker.board.turn == (orientation.black is False) else None
+                    # Do not submit a request while a GUI reset is queued.
+                    with self.control:
+                        if self.pending_reset is None:
+                            analyzer.submit(fen, fresh_until=captured_at + MAX_FRAME_AGE)
+                    publish(status, unknown)
+                    measurements.append((age * 1000, prep_ms, recognition_ms, tracking_ms))
+                else:
+                    measurements.append((age * 1000, prep_ms, 0, 0))
 
+                elapsed = now - last_stats
+                if elapsed >= 1:
+                    age_ms, prep, recog, tracking = np.mean(measurements, axis=0)
                     self.report.emit(
-                        f"Wayland: {received / elapsed:.1f} FPS\n"
-                        f"Frame prep: {average:.2f} ms\n"
-                        f"Changed frames: {changed_frames}"
+                        f"{received / elapsed:.1f} FPS · prep {prep:.1f} ms · delivery {age_ms:.1f} ms\n"
+                        f"Recognition {recog:.1f} ms · tracking {tracking:.1f} ms"
                     )
-
-                    timings.clear()
+                    measurements.clear()
                     received = 0
-                    changed_frames = 0
-                    started = time.perf_counter()
-
-        except Exception as error:
-            self.report.emit(f"Capture error: {error}")
-            print(error)
-
+                    last_stats = now
+        except (OSError, ValueError) as error:
+            self.report.emit(f"Capture error · {error}")
         finally:
-            analyzer.close()
             if process is not None:
                 if process.poll() is None:
                     process.terminate()
-
-                    try:
-                        process.wait(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait()
-
+                try:
+                    status = process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    status = process.wait()
                 process.stdout.close()
+                if not self.isInterruptionRequested():
+                    self.report.emit(f"Screen sharing ended · helper exit {status}")
+            with self.control:
+                self.analyzer = None
+            analyzer.close()

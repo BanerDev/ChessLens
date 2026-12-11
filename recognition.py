@@ -1,134 +1,187 @@
+"""Calibrated tile recognition and overlay colour compensation."""
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
+import cv2
 import numpy as np
 
-START_POSITION = (
-    "rnbqkbnr" + "pppppppp" + "." * 32
-    + "PPPPPPPP" + "RNBQKBNR"
-)
+START_POSITION = "rnbqkbnr" + "pppppppp" + "." * 32 + "PPPPPPPP" + "RNBQKBNR"
+OVERLAY_BGR = ((255, 255, 0), (255, 0, 255))
+OVERLAY_ALPHA = 89
+LIGHT_TILES = np.indices((8, 8)).sum(axis=0) % 2 == 0
 
 
-def extract_features(frame):
-    if frame.shape[:2] != (512, 512):
-        raise ValueError("Expected a 512 x 512 board")
+def tiles_of(frame):
+    if frame.shape != (512, 512, 3) or frame.dtype != np.uint8:
+        raise ValueError("Expected a 512 × 512 BGR board")
+    return frame.reshape(8, 64, 8, 64, 3).transpose(0, 2, 1, 3, 4)
 
-    tiles = (
-        frame[:, :, :3].reshape(8, 64, 8, 64, 3)
-        .transpose(0, 2, 1, 3, 4)
-        .reshape(64, 64, 64, 3)
-    )[:, 4:-4, 4:-4]
 
-    b, g, r = np.moveaxis(tiles, -1, 0)
+def extract_features(tiles):
+    pixels = tiles[:, 4:-4, 4:-4].reshape(-1, 56, 3)
+    blue, green, red = np.moveaxis(pixels, -1, 0)
+    brightest = np.maximum(np.maximum(blue, green), red)
+    darkest = np.minimum(np.minimum(blue, green), red)
+    mask = np.clip((25 - (brightest - darkest).astype(np.float32)) / 12, 0, 1)
+    gray = (blue.astype(np.float32) + green + red) / 765
+    features = np.stack((mask, gray * mask), axis=-1)
+    return cv2.resize(features, (28, pixels.shape[0] // 2),
+                      interpolation=cv2.INTER_AREA).reshape(len(tiles), -1)
 
-    chroma = (
-        np.maximum(np.maximum(b, g), r)
-        - np.minimum(np.minimum(b, g), r)
-    )
 
-    mask = np.clip(
-        (25 - chroma.astype(np.float32)) / 12, 0, 1
-    )
+def calibration_is_black(frame):
+    tiles = tiles_of(frame)
+    top, bottom = tiles[[0, 7], :, 16:48, 16:48].reshape(2, -1, 3)
 
-    gray = (b.astype(np.float32) + g + r) / 765
+    def brightness(samples):
+        neutral = samples[np.ptp(samples, axis=1) < 20]
+        if not len(neutral):
+            raise ValueError("Calibration needs distinct light and dark pieces")
+        return float(neutral.mean())
 
-    features = np.stack([mask, gray * mask], axis=-1)
-    features = features.reshape(64, 28, 2, 28, 2, 2)
+    difference = brightness(top) - brightness(bottom)
+    if abs(difference) < 30:
+        raise ValueError("Calibration cannot distinguish White and Black")
+    return difference > 0
 
-    return features.mean(axis=(2, 4)).reshape(64, -1)
+
+def screen_square(square, black=False):
+    row, column = 8 - int(square[1]), ord(square[0]) - ord("a")
+    return (7 - row, 7 - column) if black else (row, column)
+
+
+def remove_overlay_tints(frame, expected=()):
+    if not expected:
+        return frame
+    tiles = tiles_of(frame)
+    # Estimate the tile background from corners. KWin can fade windows, so the
+    # captured alpha is estimated from each known highlight, including fade-out.
+    corners = np.stack([tiles[:, :, y, x] for y in (8, 55) for x in (8, 55)], axis=2)
+    background = np.median(corners, axis=2)
+    bases = np.median(background[LIGHT_TILES], axis=0), np.median(background[~LIGHT_TILES], axis=0)
+    corrected = None
+    for row, column, colour in expected:
+        base = bases[0 if LIGHT_TILES[row, column] else 1]
+        direction = np.asarray(colour) - base
+        delta = background[row, column] - base
+        magnitude = direction @ direction
+        if magnitude < 1:
+            continue
+        alpha = (delta @ direction) / magnitude
+        if not 0.008 <= alpha <= (OVERLAY_ALPHA + 8) / 255:
+            continue
+        if np.max(np.abs(delta - alpha * direction)) > 4:
+            continue
+        if corrected is None:
+            corrected = frame.copy()
+        output = tiles_of(corrected)
+        output[row, column] = np.clip(np.rint(
+            (tiles[row, column].astype(np.float32) - alpha * np.asarray(colour)) / (1 - alpha)
+        ), 0, 255).astype(np.uint8)
+    return frame if corrected is None else corrected
+
+
+def to_placement(squares):
+    ranks = []
+    for start in range(0, 64, 8):
+        rank = "".join(squares[start:start + 8])
+        for count in range(8, 0, -1):
+            rank = rank.replace("." * count, str(count))
+        ranks.append(rank)
+    return "/".join(ranks)
 
 
 class BoardRecognizer:
-    def __init__(self, frame):
-        self._load_templates(extract_features(frame))
+    def __init__(self, frame, *, black=False):
+        features = extract_features(tiles_of(frame).reshape(64, 64, 64, 3))
+        self._load_templates(features[::-1].copy() if black else features)
+        if "".join(self.scan(frame)) != (START_POSITION[::-1] if black else START_POSITION):
+            raise ValueError("Calibration cannot distinguish all starting pieces")
 
     @classmethod
     def load(cls, path):
         instance = cls.__new__(cls)
         templates = np.load(path, allow_pickle=False)
-
-        if templates.shape != (64, 1568):
+        if (templates.shape != (64, 1568) or templates.dtype.kind != "f"
+                or not np.isfinite(templates).all()
+                or templates.min() < 0 or templates.max() > 1):
             raise ValueError("Invalid calibration profile")
-
-        if not np.isfinite(templates).all():
-            raise ValueError("Invalid template values")
-
-        instance._load_templates(templates)
+        instance._load_templates(templates.astype(np.float32, copy=False))
         return instance
 
     def save(self, path):
-        temporary = path.with_suffix(".tmp")
-
-        with temporary.open("wb") as file:
-            np.save(file, self.templates)
-
-        temporary.replace(path)
+        with NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as file:
+            temporary = Path(file.name)
+            try:
+                np.save(file, self.templates, allow_pickle=False)
+                file.close()
+                temporary.replace(path)
+            finally:
+                temporary.unlink(missing_ok=True)
 
     def _load_templates(self, templates):
         self.templates = templates
         labels = np.array(list(START_POSITION))
         occupied = labels != "."
-        area = self.templates[:, ::2].mean(axis=1)
-
+        area = templates[:, ::2].mean(axis=1)
         if np.any(area[occupied] < 0.12) or np.any(area[~occupied] > 0.035):
-            raise ValueError(
-                "Calibration rejected: reset to the starting position "
-                "with White at the bottom and select only the board."
-            )
+            raise ValueError("Calibration needs a tightly cropped, standard starting board")
 
-        self.pieces = self.templates[occupied]
-        self.labels = labels[occupied]
+        order = np.argsort(labels[occupied])
+        self.pieces = templates[occupied][order]
+        self.labels, self.offsets = np.unique(labels[occupied][order], return_index=True)
+        self.previous = None
+        self.motion = False
+        self.squares = np.full(64, "?")
 
-        self.groups = [
-            (piece, self.labels == piece)
-            for piece in sorted(set(self.labels))
-        ]
+    def classify(self, features):
+        area = features[:, ::2].mean(axis=1)
+        result = np.full(len(features), "?")
+        result[area < 0.025] = "."
+        for index in np.flatnonzero(area >= 0.10):
+            distances = np.abs(self.pieces - features[index]).mean(axis=1)
+            scores = np.minimum.reduceat(distances, self.offsets)
+            best = scores.argmin()
+            if scores[best] <= 0.12 and np.partition(scores, 1)[1] - scores[best] >= 0.018:
+                result[index] = self.labels[best]
+        return result
+
+    def scan(self, frame):
+        """Return screen order and classify only tiles whose relevant pixels changed."""
+        tiles = tiles_of(frame).reshape(64, 64, 64, 3)
+        self.motion = False
+        if self.previous is None:
+            changed = np.ones(64, dtype=bool)
+        else:
+            inner, previous = tiles[:, 4:-4, 4:-4], self.previous[:, 4:-4, 4:-4]
+            changed = np.any(inner != previous, axis=(1, 2, 3))
+            if changed.any():
+                delta = cv2.absdiff(inner[changed].reshape(-1, 56, 3),
+                                    previous[changed].reshape(-1, 56, 3))
+                # Ignore small rounding differences from inverting an overlay tint.
+                self.motion = int((delta > 18).sum()) >= 90
+        if changed.any():
+            self.squares[changed] = self.classify(extract_features(tiles[changed]))
+            self.previous = tiles
+        return self.squares.copy()
 
     def read(self, frame):
-        result = []
+        squares = self.scan(frame)
+        return to_placement(squares), int((squares == "?").sum())
 
-        for feature in extract_features(frame):
-            area = feature[::2].mean()
 
-            if area < 0.025:
-                result.append(".")
-                continue
+class Orientation:
+    def __init__(self):
+        self.black = None
 
-            if area < 0.10:
-                result.append("?")
-                continue
-
-            distances = np.abs(
-                self.pieces - feature
-            ).mean(axis=1)
-
-            scores = sorted(
-                (float(distances[group].min()), piece)
-                for piece, group in self.groups
-            )
-
-            if scores[0][0] > 0.12 or scores[1][0] - scores[0][0] < 0.018:
-                result.append("?")
-            else:
-                result.append(scores[0][1])
-
-        ranks = []
-
-        for row in range(8):
-            rank = ""
-            empty = 0
-
-            for piece in result[row * 8:(row + 1) * 8]:
-                if piece == ".":
-                    empty += 1
-                else:
-                    if empty:
-                        rank += str(empty)
-                        empty = 0
-
-                    rank += piece
-
-            if empty:
-                rank += str(empty)
-
-            ranks.append(rank)
-
-        return "/".join(ranks), result.count("?")
+    def canonical(self, squares, tracked_placement):
+        white = to_placement(squares)
+        black = to_placement(squares[::-1])
+        if white != black:
+            if white == tracked_placement:
+                self.black = False
+            elif black == tracked_placement:
+                self.black = True
+        if self.black is None:
+            return None
+        return black if self.black else white

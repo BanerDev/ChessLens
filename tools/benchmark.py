@@ -35,8 +35,15 @@ def load_application(baseline):
         exec(compile(source[start:end], module.__file__, "exec"), module.__dict__)
         return module
 
-    import ChessLens
-    return ChessLens
+    import desktop
+    import recognition
+    import tracker
+    module = ModuleType("head")
+    module.Overlay = desktop.Overlay
+    module.BoardRecognizer = recognition.BoardRecognizer
+    module.PositionTracker = tracker.PositionTracker
+    module.remove_overlay_tints = recognition.remove_overlay_tints
+    return module
 
 
 def timed(label, operation, repetitions):
@@ -112,8 +119,37 @@ def main():
     print(f"Fixture placement: {process()}")
     utilisation("Idle Qt process", lambda: (app.processEvents(), time.sleep(0.01)))
     timed("Qt crop/scale/convert/copy", prepare, 200)
-    timed("Overlay tint preprocessing", lambda: module.remove_overlay_tints(frame), 200)
-    timed("Recognition (full)", lambda: type(recognizer).scan(recognizer, module.remove_overlay_tints(frame)) if not args.baseline else recognizer.read(module.remove_overlay_tints(frame)), 150)
+    tinted = frame.copy()
+    highlights = ((6, 4, (255, 255, 0)), (4, 4, (255, 0, 255)))
+    for row, column, colour in highlights:
+        tile = tinted[row * 64:(row + 1) * 64, column * 64:(column + 1) * 64]
+        tile[:] = np.rint(tile * 0.85 + np.array(colour) * 0.15)
+
+    def tint():
+        return (module.remove_overlay_tints(tinted) if args.baseline
+                else module.remove_overlay_tints(tinted, highlights))
+
+    timed("Overlay tint preprocessing (15% alpha)", tint, 200)
+    def full_recognition():
+        if not args.baseline:
+            recognizer.previous = None
+        return process()
+
+    timed("Recognition including tint (full)", full_recognition, 150)
+    timed("Recognition including tint (steady frame)", process, 150)
+    changed = frame.copy()
+    changed[256:320, 256:320] = frame[384:448, 256:320]
+    changed[384:448, 256:320] = frame[256:320, 256:320]
+
+    def changed_squares():
+        recognizer.read(frame)
+        started = time.perf_counter_ns()
+        recognizer.read(changed)
+        return (time.perf_counter_ns() - started) / 1e6
+
+    incremental = [changed_squares() for _ in range(150)]
+    print(f"Recognition (two changed tiles): median {statistics.median(incremental):.3f} ms, "
+          f"p95 {statistics.quantiles(incremental, n=100, method='inclusive')[94]:.3f} ms")
     timed("Tracking (initial + two plies)", track, 150)
     timed("Offscreen overlay render", overlay.grab, 150)
     utilisation("Replay at a 30 Hz target", lambda: (
@@ -127,7 +163,7 @@ def main():
         search()
         timed("Warm Stockfish response", search, 15)
         timed("Offline pipeline (stage proxy, no settling or desktop capture)",
-              lambda: (prepare(), process(), track(), search(), overlay.grab()), 15)
+              lambda: (prepare(), full_recognition(), track(), search(), overlay.grab()), 15)
     finally:
         engine.quit()
     print(f"Parent peak RSS: {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024:.1f} MiB")

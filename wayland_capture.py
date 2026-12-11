@@ -1,77 +1,78 @@
-
-import sys
-import time
+"""Qt Wayland ScreenCast helper, invoked through ChessLens.py."""
+import os
+import queue
 import struct
+from threading import Thread
+import time
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QImage
-from PySide6.QtWidgets import QApplication
-from PySide6.QtMultimedia import (
-    QScreenCapture,
-    QMediaCaptureSession,
-    QVideoSink
-)
-
-x, y, width, height = map(int, sys.argv[1:5])
-
-app = QApplication([])
-
-capture = QScreenCapture()
-session = QMediaCaptureSession()
-sink = QVideoSink()
-
-session.setScreenCapture(capture)
-session.setVideoSink(sink)
+BOARD_PIXELS = 512
+FRAME_BYTES = BOARD_PIXELS ** 2 * 3
+HEADER = struct.Struct("<df")  # monotonic callback seconds, preparation milliseconds
+PACKET_BYTES = HEADER.size + FRAME_BYTES
+CAPTURE_HZ = 30
+MAX_FRAME_AGE = 0.35
 
 
-def receive_frame(frame):
-    if not frame.isValid():
-        return
+def run(region):
+    os.environ["QT_QPA_PLATFORM"] = "wayland"
+    os.environ["QT_MEDIA_BACKEND"] = "ffmpeg"
 
-    started = time.perf_counter()
+    from PySide6.QtCore import Qt, QTimer
+    from PySide6.QtGui import QImage
+    from PySide6.QtMultimedia import QMediaCaptureSession, QScreenCapture, QVideoSink
+    from PySide6.QtWidgets import QApplication
+    import sys
 
-    image = frame.toImage()
+    x, y, width, height = region
+    app = QApplication([])
+    capture = QScreenCapture()
+    session = QMediaCaptureSession()
+    sink = QVideoSink()
+    session.setScreenCapture(capture)
+    session.setVideoSink(sink)
 
-    if image.isNull():
-        return
+    packets = queue.Queue(maxsize=1)
+    next_frame = 0.0
 
-    if x < 0 or y < 0 or x + width > image.width() or y + height > image.height():
-        print("Selected region exceeds shared monitor", file=sys.stderr)
-        app.quit()
-        return
+    def send_frames():
+        while True:
+            packet = packets.get()
+            try:
+                sys.stdout.buffer.write(packet)
+                sys.stdout.buffer.flush()
+            except BrokenPipeError:
+                return
 
-    image = image.copy(x, y, width, height)
+    Thread(target=send_frames, daemon=True, name="chesslens-frame-pipe").start()
 
-    image = image.scaled(
-        512, 512,
-        Qt.IgnoreAspectRatio,
-        Qt.SmoothTransformation
-    )
+    def receive_frame(frame):
+        nonlocal next_frame
+        started = time.monotonic()
+        if not frame.isValid() or started < next_frame or packets.full():
+            return
+        next_frame = started + 1 / CAPTURE_HZ
+        image = frame.toImage()
+        if image.isNull():
+            return
+        if x < 0 or y < 0 or x + width > image.width() or y + height > image.height():
+            print("Selected region exceeds the shared monitor", file=sys.stderr)
+            app.exit(2)
+            return
 
-    image = image.convertToFormat(
-        QImage.Format.Format_BGR888
-    )
+        image = image.copy(x, y, width, height).scaled(
+            BOARD_PIXELS, BOARD_PIXELS, Qt.IgnoreAspectRatio, Qt.SmoothTransformation
+        ).convertToFormat(QImage.Format.Format_BGR888)
+        pixels = image.bits().tobytes()
+        duration = (time.monotonic() - started) * 1000
+        packets.put_nowait(HEADER.pack(started, duration) + pixels)
 
-    pixels = image.bits().tobytes()
+    def error_occurred(_error, message):
+        print(f"Wayland capture error: {message}", file=sys.stderr)
+        app.exit(2)
 
-    duration = (time.perf_counter() - started) * 1000
-
-    try:
-        sys.stdout.buffer.write(
-            struct.pack("<f", duration) + pixels
-        )
-        sys.stdout.buffer.flush()
-    except BrokenPipeError:
-        app.quit()
-
-
-def capture_error(*args):
-    print("Wayland capture error:", args, file=sys.stderr)
-    app.quit()
-
-
-sink.videoFrameChanged.connect(receive_frame)
-capture.errorOccurred.connect(capture_error)
-
-QTimer.singleShot(0, lambda: capture.setActive(True))
-app.exec()
+    sink.videoFrameChanged.connect(receive_frame)
+    capture.errorOccurred.connect(error_occurred)
+    QTimer.singleShot(0, lambda: capture.setActive(True))
+    code = app.exec()
+    capture.setActive(False)
+    return code

@@ -1,67 +1,110 @@
+"""Recover the game state from independently observed piece placements."""
+from dataclasses import dataclass
 
 import chess
+
+SETTLE_SECONDS = 0.080
+
+
+@dataclass(frozen=True)
+class Tracking:
+    message: str
+    fen: str | None = None
+
+
+def placement_key(board):
+    return (
+        board.pawns, board.knights, board.bishops, board.rooks,
+        board.queens, board.kings, board.occupied_co[chess.WHITE],
+    )
+
+
+def matching_path(board, placement):
+    try:
+        target = chess.BaseBoard(placement)
+    except ValueError:
+        return None
+    if target.king(chess.WHITE) is None or target.king(chess.BLACK) is None:
+        return None
+    key = placement_key(target)
+    trial = board.copy(stack=False)
+    match = None
+
+    def matches():
+        return placement_key(trial) == key
+
+    for first in list(trial.legal_moves):
+        trial.push(first)
+        if matches():
+            if match is not None:
+                return None
+            match = (first,)
+        for second in list(trial.legal_moves):
+            trial.push(second)
+            if matches():
+                if match is not None:
+                    return None
+                match = (first, second)
+            trial.pop()
+        trial.pop()
+    return match
 
 
 class PositionTracker:
     def __init__(self):
         self.board = chess.Board()
         self.synced = False
+        self.last_observed = -float("inf")
+        self.pending = None
+        self.pending_since = 0.0
+        self.rejected = None
+        self.result = Tracking("Show the standard starting position")
 
-    def observe(self, placement, unknown=0):
-        if unknown:
-            return "Tracking: waiting for clear position"
+    def invalidate(self, message):
+        self.pending = None
+        self.result = Tracking(message)
+        return self.result
 
-        if placement == chess.Board().board_fen():
-            self.board.reset()
-            self.synced = True
-            return self.describe()
+    def observe(self, placement, unknown=0, *, captured_at, motion=False):
+        if captured_at <= self.last_observed:
+            return self.result
+        self.last_observed = captured_at
 
-        if not self.synced:
-            return "Tracking: start from initial position"
+        if unknown or "?" in placement:
+            return self.invalidate("Waiting for a clear board")
+        if not self.synced and placement != chess.STARTING_BOARD_FEN:
+            return self.invalidate("Show the standard starting position")
 
-        if placement == self.board.board_fen():
-            return self.describe()
+        if motion:
+            return self.invalidate("Waiting for board motion to stop")
 
-        candidates = []
+        current = self.board.board_fen()
+        if self.synced and placement == current and self.result.fen:
+            return self.result
+        if placement != self.pending:
+            self.pending = placement
+            self.pending_since = captured_at
+            self.result = Tracking("Waiting for the board to settle")
+            return self.result
+        if captured_at - self.pending_since < SETTLE_SECONDS:
+            return self.result
 
-        for move in list(self.board.legal_moves):
-            trial = self.board.copy(stack=False)
-            trial.push(move)
+        if self.synced and placement != current:
+            if placement != self.rejected:
+                path = matching_path(self.board, placement)
+                if path is None:
+                    self.rejected = placement
+                else:
+                    for move in path:
+                        self.board.push(move)
+            if placement == self.rejected:
+                self.result = Tracking("Uncertain position · return to the tracked board or reset at a new game")
+                return self.result
 
-            if trial.board_fen() == placement:
-                candidates.append([move])
-
-        if not candidates:
-            for first in list(self.board.legal_moves):
-                trial = self.board.copy(stack=False)
-                trial.push(first)
-
-                for second in list(trial.legal_moves):
-                    trial.push(second)
-
-                    if trial.board_fen() == placement:
-                        candidates.append([first, second])
-
-                    trial.pop()
-
-        if len(candidates) == 1:
-            for move in candidates[0]:
-                self.board.push(move)
-
-            return self.describe()
-
-        return "Tracking: position uncertain"
-
-    def describe(self):
+        self.synced = True
+        self.pending = None
+        self.rejected = None
         turn = "White" if self.board.turn else "Black"
-
-        last = (
-            self.board.peek().uci()
-            if self.board.move_stack else "None"
-        )
-
-        return (
-            f"Turn: {turn}\n"
-            f"Last move: {last}\n"
-            f"FEN: {self.board.fen()}"
-        )
+        last = self.board.peek().uci() if self.board.move_stack else "—"
+        self.result = Tracking(f"{turn} to move · last move {last}", self.board.fen())
+        return self.result
