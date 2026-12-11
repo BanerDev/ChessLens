@@ -9,6 +9,8 @@
 - Remember the verified selection across restarts. Detect a verified new game in the same capture session, release completed move history, and preserve the analysis toggle. Recover a shifted or resized grid within the saved area.
 - Remove ChessLens’s highlight tint over a practice board’s last-move colour without losing the underlying piece or restarting analysis.
 
+- Review a completed game at a matched or explicitly selected PGN ply. Recover side to move, castling rights, en passant eligibility, counters and the move stack from the exported record.
+
 ## v1.0 · 2026-12-11
 
 - Reduced the interface to Select Region and Start/Stop Analysis. Calibration runs automatically on the initial board when a usable saved profile is unavailable.

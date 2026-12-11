@@ -2,13 +2,15 @@
 import sys
 
 from PySide6.QtCore import QCoreApplication, QPoint, QRect, QSettings, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QCursor, QPainter, QRegion
+from PySide6.QtGui import QColor, QCursor, QKeySequence, QPainter, QRegion, QShortcut
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
-    QApplication, QHBoxLayout, QLabel, QMessageBox, QPushButton, QRubberBand, QVBoxLayout, QWidget,
+    QApplication, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QMessageBox,
+    QPushButton, QRubberBand, QVBoxLayout, QWidget,
 )
 
 from capture import CaptureWorker
+from game_review import GameReview, MAX_PGN_BYTES, ReviewSelection
 from recognition import OVERLAY_ALPHA, OVERLAY_BGR, screen_square
 from shortcuts import APPLICATION_ID, GlobalShortcut, SOCKET_NAME
 
@@ -150,6 +152,7 @@ class ChessLens(QWidget):
         self.overlay = None
         self.aligned = False
         self.opening_status = None
+        self.review = None
         self.opening_dialog = None
         self.declined_opening = None
         self.selector = None
@@ -189,6 +192,11 @@ class ChessLens(QWidget):
         layout.addLayout(controls)
         layout.addWidget(self.shortcut_status)
         self.set_controls(False)
+        self.open_review_shortcut = QShortcut(QKeySequence.StandardKey.Open, self)
+        self.open_review_shortcut.activated.connect(self.open_review)
+        self.leave_review_shortcut = QShortcut(QKeySequence("Esc"), self)
+        self.leave_review_shortcut.activated.connect(self.leave_review)
+        self.analysis_button.setToolTip("Ctrl+Alt+A to toggle analysis. Ctrl+O to open a completed game PGN.")
         self.setStyleSheet("""
             QWidget { background: #111012; color: #f1e9ea; font-size: 13px; }
             QLabel#title { color: #f7f0f0; font-size: 26px; font-weight: 700; }
@@ -237,6 +245,44 @@ class ChessLens(QWidget):
 
     def set_controls(self, active):
         self.analysis_button.setEnabled(active)
+
+    def open_review(self):
+        if self.closing or self.selector is not None:
+            return
+        filename, _ = QFileDialog.getOpenFileName(self, "Open a completed game", "", "Chess games (*.pgn)")
+        if not filename:
+            return
+        try:
+            with open(filename, "rb") as file:
+                data = file.read(MAX_PGN_BYTES + 1)
+            if len(data) > MAX_PGN_BYTES:
+                raise ValueError("Choose a single-game PGN smaller than 1 MB.")
+            game = GameReview(data.decode("utf-8-sig"))
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "PGN unavailable", str(error))
+            return
+
+        options = ["Match the visible board automatically", *game.labels]
+        option, accepted = QInputDialog.getItem(
+            self, "Review position", "Choose a PGN position or match the board", options, 0, False
+        )
+        if accepted:
+            index = options.index(option)
+            self.set_review(ReviewSelection(game, index - 1 if index else None))
+
+    def leave_review(self):
+        if self.review is not None:
+            self.set_review(None)
+
+    def set_review(self, selection):
+        self.stop_analysis()
+        self.review = selection
+        if self.worker is not None:
+            self.worker.set_review(selection)
+        if selection is None:
+            self.details.setText("Practice · show the starting position")
+        else:
+            self.details.setText("Review · show the PGN position and choose Start Analysis")
 
     def restore_capture(self):
         if self.worker is None and self.selector is None and not self.closing:
@@ -302,6 +348,7 @@ class ChessLens(QWidget):
         self.worker.engine_report.connect(self.engine_report)
         self.worker.capture_ended.connect(self.capture_ended)
         self.worker.finished.connect(self.capture_finished)
+        self.worker.set_review(self.review)
         self.worker.set_analysis_enabled(self.enabled)
         self.worker.start()
         self.set_controls(True)
@@ -336,7 +383,7 @@ class ChessLens(QWidget):
                 self.overlay.set_move(None)
         if result.fen:
             self.declined_opening = None
-        side = "" if black is None else ("Black · " if black else "White · ")
+        side = "" if black is None or self.review else ("Black · " if black else "White · ")
         suffix = f" · {unknown} uncertain" if unknown else ""
         self.details.setText(side + result.message + suffix)
         self.details.setToolTip(result.fen or result.message)
@@ -390,7 +437,8 @@ class ChessLens(QWidget):
             self.enabled = True
             self.worker.set_analysis_enabled(True)
             self.analysis_button.setText("Stop Analysis")
-            self.analysis_status.setText("Waiting for a verified position on your turn")
+            self.analysis_status.setText("Waiting for a verified PGN position" if self.review is not None
+                                         else "Waiting for a verified position on your turn")
             self.declined_opening = None
             self.ask_opening_confirmation()
 

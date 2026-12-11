@@ -14,6 +14,15 @@ Start **ChessLens** from the KDE application launcher or run `./ChessLens.py` fr
 
 ChessLens remembers the last verified selection and offers it to KDE again on launch. KDE may ask for fresh sharing permission. The capture path supports a single monitor at 100% scaling. Resetting to a genuine starting position after a detected ending or an irreversible change begins the next game. Resignations, clock results, and agreed draws are outside the board pixels. If a position could simply be a legal return to the starting diagram, ChessLens preserves the observed history. Later diagrams need observed history to establish castling rights, en passant, and counters. ChessLens retains legal history through turns, castling-right changes, en passant and promotions, and stops recommending moves when a game ends.
 
+## Review a completed Chess.com game from any recorded move
+
+1. Open the finished game’s Analysis board, close any result popup that covers the board, and use **Share → PGN → Download**. [Chess.com PGN export instructions](https://support.chess.com/en/articles/8705305-how-do-i-get-a-pgn-of-my-game)
+2. In ChessLens, press **Ctrl+O** and open the downloaded PGN. Choose automatic matching or select the exact move. Use an exact move when the same piece placement appears more than once.
+3. Display the position on the review board and choose **Start Analysis**. ChessLens replays the PGN from its supplied starting position, matches all pieces in either orientation, and uses the FEN and move history for the matched point. You can step through the recorded game while using automatic matching.
+4. Press **Esc** in ChessLens to leave review mode.
+
+Use the same board and piece theme as your saved calibration. If the theme has no saved calibration, show the standard starting board briefly, then return to the review position. This workflow uses an explicitly imported completed-game record. Chess.com prohibits engine assistance during games against other users. [Chess.com Fair Play Policy](https://www.chess.com/legal/fair-play)
+
 ## Install or repair the launch environment
 
 Use the existing project environment or create one with `python -m venv .venv`, then run `.venv/bin/python -m pip install -r requirements.txt`. KDE needs an XWayland display, the ScreenCast and GlobalShortcuts desktop portals, and PipeWire. Stockfish 19 was tested. ChessLens uses the bundled executable when present, then searches `PATH`. Use `CHESSLENS_STOCKFISH=/absolute/path/to/stockfish ./ChessLens.py` for another installation.

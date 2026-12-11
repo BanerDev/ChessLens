@@ -17,6 +17,7 @@ from PySide6.QtWidgets import QApplication
 
 import capture
 from desktop import ChessLens, saved_region, supported_screen
+from game_review import GameReview
 from practice_engine import PracticeEngine
 from recognition import BoardRecognizer
 from test_chesslens import synthetic_board
@@ -198,6 +199,34 @@ class SessionTests(unittest.TestCase):
                     observe(board, True, third_bounds, highlighted=True)
                     self.assertEqual(seen_engine_boards[-1].move_stack, board.move_stack)
                     self.assertEqual(window.overlay.geometry(), QRect(*third_bounds).translated(screen.geometry().topLeft()))
+                    # A completed-game review matches an unrelated position and submits
+                    # the exported move stack, even when the side at the bottom is Black.
+                    pgn = Path(directory) / "review.pgn"
+                    pgn.write_text("1. Nf3 d5 2. d4 Nc6 0-1")
+                    review = GameReview(pgn.read_text())
+                    with (patch("desktop.QFileDialog.getOpenFileName", return_value=(str(pgn), "")),
+                          patch("desktop.QInputDialog.getItem",
+                                return_value=("Match the visible board automatically", True))):
+                        window.open_review()
+                    self.assertFalse(window.enabled)
+                    window.toggle_analysis()
+                    reviewed = review.board_at(4)
+                    observe(reviewed, True, third_bounds, highlighted=True)
+                    self.assertIn("Review · 2...Nc6 · White to move", window.details.text())
+                    self.assertEqual(seen_engine_boards[-1].move_stack, reviewed.move_stack)
+
+                    out_of_review = reviewed.copy()
+                    out_of_review.push_san("c4")
+                    pixels = synthetic_board(out_of_review, black=True).tobytes()
+                    deadline = time.monotonic() + 2
+                    while time.monotonic() < deadline:
+                        pipe.frame(pixels, third_bounds)
+                        app.processEvents()
+                        time.sleep(0.032)
+                        if window.overlay.move is None and "does not match" in window.details.text():
+                            break
+                    self.assertIsNone(window.overlay.move)
+                    self.assertIn("does not match", window.details.text())
                     self.assertIs(window.worker, worker)
                     self.assertEqual(start_helper.call_count, 1)
                     self.assertEqual(len(engines), 1)

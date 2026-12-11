@@ -37,6 +37,10 @@ Two or more fresh observations spanning at least 80 ms are required to confirm a
 
 The engine receives a complete FEN and an independent copy of the verified move stack on the detected player’s turn. FEN records an en passant target after a verified double pawn push and legality remains governed by python-chess. Terminal positions are displayed without a recommendation. The result carries its request revision and the GUI checks that it is still current. The 350 ms frame deadline gates late results. Stopping, resetting or changing position invalidates pending work. An XDG host registry call associates the desktop file with the same connection used to register Ctrl+Alt+A. [XDG Desktop Portal Registry](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.host.portal.Registry.html)
 
+## Completed-game review
+
+`game_review.py` indexes legal mainline positions from one explicitly imported completed PGN. The capture worker matches an unobstructed, settled piece placement in either orientation. A repeated placement requires an exact ply because the same diagram can have different castling rights, side to move, or counters. Stockfish receives the reconstructed board and move stack for the selected point. While a file is open, recommendations stay confined to positions in that file. Leaving review resets practice tracking to require fresh evidence.
+
 ## Remaining constraints
 
 The pixel classifier is limited to calibrated themes, known pieces and square-aligned crops. Clock, move-list, and arbitrary diagram import are outside the current capture pipeline. Perspective distortion, display scaling and multiple shared outputs require explicit geometry support. Two-ply recovery is intentionally bounded. A long gap may require returning to a previously verified board or resetting at the next game. Capture age is timed from Qt’s callback, and does not include compositor-to-callback or monitor scanout.
