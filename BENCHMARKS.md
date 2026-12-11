@@ -58,3 +58,19 @@ The diagnostic run reproduced changing classifications and zero-unknown uncertai
 CPU samples are percentages of one core. The idle main process was about 1% CPU and 163 MiB RSS. In steady capture with a visible move, the UI was about 5–7% CPU and 176 MiB RSS. The Qt capture helper was about 19–20% CPU and 493 MiB RSS. Stockfish was idle between requests and used about 333 MiB RSS after warm-up. In the 0.85 s sampling interval that included the second search, the UI/helper/engine used 9%, 19% and 22% of a core respectively. Each RSS is per process and can include shared pages. The harness’s offline Qt fixture was part of the UI process.
 
 The live figures are from a short verification run on one theme. Paint timestamps exclude display scanout. Callback timing excludes source-to-callback delay. The board-to-highlight value includes the compositor, fresh-frame settling and the engine search. The untouched baseline was benchmarked through offline replay.
+
+## v1.0 stability pass
+
+The same 30 Hz replay compared v1.0 with the prior audited version. The release recognizer skips exact repeats, uses a packed pixel comparison and runs OpenCV with one worker thread. No capture or engine setting changed.
+
+| Stage | Prior median | v1.0 median | v1.0 p95 |
+| --- | ---: | ---: | ---: |
+| Full recognition | 3.682 ms | 3.826 ms | 4.197 ms |
+| Steady frame recognition | 0.239 ms | 0.106 ms | 0.126 ms |
+| Recognition with two changed tiles | 0.642 ms | 0.514 ms | 0.576 ms |
+| Tracking from the starting board through two plies | 2.659 ms | 2.738 ms | 2.977 ms |
+| Warm Stockfish response | 101.231 ms | 100.927 ms | 101.663 ms |
+
+The v1.0 replay sustained 29.9 iterations/s at 0.9% of one core and 165.0 MiB RSS. The previous steady-frame run used 1.6% and 165.6 MiB. Idle replay-process CPU remained 0.4%. Replay excludes PipeWire and Stockfish resource usage.
+
+A second live KDE run used the offline board from Black’s perspective with a fresh calibration path. The two physical Ctrl+Alt+A presses started and stopped analysis. ChessLens tracked `e2e4` and `e7e5`, showed a response only on Black’s turn, and removed the highlight during White’s turn and after stopping. The capture worker shut down cleanly. Delivered capture remained near 25 FPS. This smoke run preceded the last OpenCV tuning. The final performance figures above come from offline replay.

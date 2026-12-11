@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.0 · 2026-12-11
+
+- Reduced the interface to Select Region and Start/Stop Analysis. Calibration runs automatically on the initial board when a usable saved profile is unavailable.
+- Retained complete game history through both orientations and passed it to Stockfish. Recorded six-field FEN, displayed checks and terminal results, and suppressed recommendations after capture loss.
+- Reduced steady-frame recognition work and limited OpenCV to one worker thread for board-sized operations.
+- Verified full-game replays in both orientations, every square mapping, all castlings and promotions, en passant, captures, terminal states and the KDE launch and shortcut paths.
+
 ## 2026-12-11
 
 - Preserved the original application under the `baseline` Git tag and recorded the engineering audit and benchmark baseline.
