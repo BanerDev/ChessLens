@@ -222,8 +222,8 @@ class ChessLens(QWidget):
         if self.command_server.listen(SOCKET_NAME):
             self.command_server.newConnection.connect(self.handle_local_connection)
             self.hotkey.start()
-            if self.saved_selection is not None:
-                QTimer.singleShot(0, self, self.restore_capture)
+            self.set_controls(supported_screen() is not None)
+            self.status.setText("Start Analysis to scan the monitor")
         else:
             self.shortcut_status.setText("Shortcut is managed by the existing ChessLens instance")
 
@@ -320,7 +320,7 @@ class ChessLens(QWidget):
             return
         self.start_capture(region, save=True)
 
-    def start_capture(self, region, *, save=False):
+    def start_capture(self, region, *, save=False, screen_review=False):
         screen = supported_screen()
         if region is None or screen is None or not screen.geometry().contains(region):
             self.status.setText("Select the board on the current monitor")
@@ -330,7 +330,9 @@ class ChessLens(QWidget):
         self.selection_screen = screen
         self.selection_needs_save = save
         screen = screen.geometry()
-        if self.frameGeometry().intersects(region):
+        if screen_review:
+            self.move(screen.topLeft())
+        elif self.frameGeometry().intersects(region):
             for point in (screen.topLeft(), QPoint(region.right() + 16, screen.top()),
                           QPoint(screen.left(), region.bottom() + 16), screen.bottomRight() - self.rect().bottomRight()):
                 candidate = self.frameGeometry()
@@ -339,8 +341,10 @@ class ChessLens(QWidget):
                     self.move(point)
                     break
         self.overlay = Overlay(region)
-        self.status.setText(f"Selected board · {region.width()} × {region.height()}")
-        self.worker = CaptureWorker((*region.translated(-screen.topLeft()).getRect(), screen.width(), screen.height()))
+        self.status.setText("Full-monitor screen review" if screen_review else
+                            f"Selected board · {region.width()} × {region.height()}")
+        self.worker = CaptureWorker((*region.translated(-screen.topLeft()).getRect(),
+                                     screen.width(), screen.height()), screen_review=screen_review)
         self.overlay.move_changed.connect(self.worker.set_overlay_move)
         self.worker.report.connect(self.capture_report)
         self.worker.board_report.connect(self.board_report)
@@ -427,8 +431,10 @@ class ChessLens(QWidget):
     def toggle_analysis(self):
         if self.closing or self.reselecting or self.selector is not None:
             return
-        if self.worker is None and self.saved_selection is not None:
-            self.restore_capture()
+        if self.worker is None:
+            screen = supported_screen()
+            if screen is not None:
+                self.start_capture(screen.geometry(), screen_review=True)
         if self.worker is None or not self.worker.isRunning():
             return
         if self.enabled:
@@ -437,8 +443,12 @@ class ChessLens(QWidget):
             self.enabled = True
             self.worker.set_analysis_enabled(True)
             self.analysis_button.setText("Stop Analysis")
-            self.analysis_status.setText("Waiting for a verified PGN position" if self.review is not None
-                                         else "Waiting for a verified position on your turn")
+            if self.worker.screen_review:
+                self.analysis_status.setText("Waiting for a verified screen review position")
+                self.showMinimized()
+            else:
+                self.analysis_status.setText("Waiting for a verified PGN position" if self.review is not None
+                                             else "Waiting for a verified position on your turn")
             self.declined_opening = None
             self.ask_opening_confirmation()
 
@@ -448,6 +458,8 @@ class ChessLens(QWidget):
             self.opening_dialog.reject()
         if self.worker is not None:
             self.worker.set_analysis_enabled(False)
+            if self.worker.screen_review and self.isMinimized() and not self.closing:
+                self.showNormal()
         if self.overlay is not None:
             self.overlay.set_move(None)
         self.analysis_button.setText("Start Analysis")
@@ -471,10 +483,10 @@ class ChessLens(QWidget):
             self.overlay.close()
             self.overlay.deleteLater()
             self.overlay = None
-        self.set_controls(self.saved_selection is not None)
+        self.set_controls(supported_screen() is not None)
         self.details.setText("No shared board")
-        if self.saved_selection is not None and not self.reselecting and not self.closing:
-            self.status.setText("Use Start Analysis to share the saved region again")
+        if not self.reselecting and not self.closing:
+            self.status.setText("Use Start Analysis to scan the monitor again")
         if self.reselecting and not self.closing:
             self.reselecting = False
             self.select_region()

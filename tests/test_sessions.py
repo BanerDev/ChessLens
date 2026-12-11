@@ -73,7 +73,7 @@ class SessionTests(unittest.TestCase):
             self.assertIsNone(saved_region(reopened, screen))
         app.processEvents()
 
-    def test_window_restores_capture_without_opening_selector(self):
+    def test_start_analysis_uses_the_full_monitor_even_with_a_saved_region(self):
         app = QApplication.instance() or QApplication([])
         screen = supported_screen()
         region = QRect(31, 36, 420, 420)
@@ -87,7 +87,9 @@ class SessionTests(unittest.TestCase):
                 window = ChessLens(settings=settings)
                 try:
                     app.processEvents()
-                    start.assert_called_once_with(window, region.translated(screen.geometry().topLeft()))
+                    start.assert_not_called()
+                    window.toggle_analysis()
+                    start.assert_called_once_with(window, screen.geometry(), screen_review=True)
                     self.assertIsNone(window.selector)
                 finally:
                     window.close()

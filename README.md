@@ -2,7 +2,15 @@
 
 ChessLens analyses an offline chess board visible on your KDE desktop. It uses local screen capture, calibrated piece recognition and Stockfish. Use it for offline chess, position analysis and practice or bot games that explicitly permit assistance.
 
-## Launch on KDE Wayland
+## Scan a completed Chess.com game
+
+1. Open the finished game with the move list visible from move 1 through the result. Dismiss any popup covering the board.
+2. Click **Start Analysis** and share the full monitor when KDE prompts. ChessLens minimizes its controls, finds the grid, reads the move list and checks the reconstructed position against the board.
+3. Use **Ctrl+Alt+A** to toggle analysis. If history is ambiguous, try the PGN fallback below.
+
+Screen review runs Tesseract locally and needs its English or Afrikaans language data. It requires a readable two-column move list and a saved calibration for the board theme. To calibrate a new theme, briefly show its standard starting board. The scanner requires a completed-game result in the visible list. [Chess.com Fair Play Policy](https://www.chess.com/legal/fair-play)
+
+## Practice using a selected region on KDE Wayland
 
 Start **ChessLens** from the KDE application launcher or run `./ChessLens.py` from the project directory. The entry point uses the project’s `.venv` when present.
 
@@ -12,9 +20,9 @@ Start **ChessLens** from the KDE application launcher or run `./ChessLens.py` fr
 4. Choose **Start Analysis** or press **Ctrl+Alt+A**. Click-through highlights appear during the detected player’s verified turn. Stopping analysis leaves board tracking active.
 5. Keep the same selection between games. ChessLens clears the highlight at game over and waits for a verified opening. It keeps your analysis setting and follows a board that moves or changes size inside the selected area. Use **Select Region** again if it cannot locate the board there.
 
-ChessLens remembers the last verified selection and offers it to KDE again on launch. KDE may ask for fresh sharing permission. The capture path supports a single monitor at 100% scaling. Resetting to a genuine starting position after a detected ending or an irreversible change begins the next game. Resignations, clock results, and agreed draws are outside the board pixels. If a position could simply be a legal return to the starting diagram, ChessLens preserves the observed history. Later diagrams need observed history to establish castling rights, en passant, and counters. ChessLens retains legal history through turns, castling-right changes, en passant and promotions, and stops recommending moves when a game ends.
+ChessLens remembers the last verified manual selection. Starting analysis from a newly opened window defaults to full-monitor screen review. KDE may ask for fresh sharing permission. The capture path supports a single monitor at 100% scaling. Resetting to a genuine starting position after a detected ending or an irreversible change begins the next game. Resignations, clock results, and agreed draws are outside the board pixels. If a position could simply be a legal return to the starting diagram, ChessLens preserves the observed history. Later diagrams need observed history to establish castling rights, en passant, and counters. ChessLens retains legal history through turns, castling-right changes, en passant and promotions, and stops recommending moves when a game ends.
 
-## Review a completed Chess.com game from any recorded move
+## Review from a PGN when the list is unreadable or incomplete
 
 1. Open the finished game’s Analysis board, close any result popup that covers the board, and use **Share → PGN → Download**. [Chess.com PGN export instructions](https://support.chess.com/en/articles/8705305-how-do-i-get-a-pgn-of-my-game)
 2. In ChessLens, press **Ctrl+O** and open the downloaded PGN. Choose automatic matching or select the exact move. Use an exact move when the same piece placement appears more than once.

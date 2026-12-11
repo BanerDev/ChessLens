@@ -12,13 +12,13 @@ import chess
 import numpy as np
 from PySide6.QtCore import QThread, Signal
 
-from game_review import ReviewTracker
+from game_review import GameReview, ReviewSelection, ReviewTracker
 from practice_engine import PracticeEngine
 from recognition import (BoardRecognizer, Orientation, calibration_is_black,
                          remove_overlay_tints, screen_square, OVERLAY_BGR,
                          START_POSITION, to_placement)
 from tracker import PositionTracker, SETTLE_SECONDS, Tracking, WHITE_OPENINGS
-from wayland_capture import BOARD_PIXELS, HEADER, MAX_FRAME_AGE, PACKET_BYTES
+from wayland_capture import BOARD_PIXELS, HEADER, MAX_FRAME_AGE, PACKET_BYTES, REVIEW_BYTES
 
 ROOT = Path(__file__).resolve().parent
 PROFILE_PATH = ROOT / "piece_templates.npy"
@@ -32,18 +32,21 @@ def analysis_fen(status, turn, black):
 
 
 class FrameStream:
-    def __init__(self):
+    def __init__(self, *, screen_review=False):
         self.buffer = bytearray()
+        self.packet_size = PACKET_BYTES + (REVIEW_BYTES if screen_review else 0)
+        self.review_data = b""
 
     def receive(self, chunk):
         """Decode the newest complete packet, preserving a partial tail."""
         self.buffer.extend(chunk)
-        count = len(self.buffer) // PACKET_BYTES
+        count = len(self.buffer) // self.packet_size
         if not count:
             return None, 0
-        offset = (count - 1) * PACKET_BYTES
+        offset = (count - 1) * self.packet_size
         packet = bytes(self.buffer[offset:offset + PACKET_BYTES])
-        del self.buffer[:count * PACKET_BYTES]
+        self.review_data = bytes(self.buffer[offset + PACKET_BYTES:count * self.packet_size]).rstrip(b"\0")
+        del self.buffer[:count * self.packet_size]
         timestamp, prep_ms, *bounds = HEADER.unpack_from(packet)
         frame = np.frombuffer(packet, dtype=np.uint8, offset=HEADER.size)
         return (timestamp, prep_ms, frame.reshape(BOARD_PIXELS, BOARD_PIXELS, 3), tuple(bounds)), count
@@ -56,9 +59,10 @@ class CaptureWorker(QThread):
     capture_ended = Signal()
     board_bounds = Signal(object)
 
-    def __init__(self, region):
+    def __init__(self, region, *, screen_review=False):
         super().__init__()
         self.region = region
+        self.screen_review = screen_review
         self.analysis_enabled = False
         self.analyzer = None
         self.control = Lock()
@@ -118,7 +122,10 @@ class CaptureWorker(QThread):
             except (ValueError, OSError, EOFError) as error:
                 self.report.emit(f"Saved calibration unavailable · {error}")
 
-        stream = FrameStream()
+        stream = FrameStream(screen_review=self.screen_review)
+        screen_data = b""
+        screen_selection = None
+        screen_status = "Reading the completed game's move list"
         tracker = PositionTracker()
         orientation = Orientation()
         current_review = None
@@ -160,7 +167,8 @@ class CaptureWorker(QThread):
 
         try:
             process = subprocess.Popen(
-                [sys.executable, str(ROOT / "ChessLens.py"), "--capture-helper", *map(str, self.region)],
+                [sys.executable, str(ROOT / "ChessLens.py"), "--capture-helper", *map(str, self.region),
+                 *(["--screen-review"] if self.screen_review else [])],
                 stdout=subprocess.PIPE,
             )
             fd = process.stdout.fileno()
@@ -168,16 +176,6 @@ class CaptureWorker(QThread):
             publish(Tracking("Finding the 8 × 8 board inside the selected region"))
 
             while not self.isInterruptionRequested():
-                with self.control:
-                    requested_review = self.review
-                if requested_review is not current_review:
-                    current_review = requested_review
-                    review_tracker = ReviewTracker(current_review) if current_review else None
-                    tracker = PositionTracker()
-                    orientation = Orientation()
-                    pending_calibration = None
-                    publish(Tracking("Review · waiting for the selected board" if current_review
-                                     else "Show the standard starting position"))
                 ready, _, _ = select.select([fd], [], [], 0.025)
                 now = time.monotonic()
                 if not ready:
@@ -217,6 +215,31 @@ class CaptureWorker(QThread):
                     analyzer.submit(None)
                     publish(invalidate("Waiting for a clear 8 × 8 grid"))
                     continue
+                if self.screen_review and stream.review_data != screen_data:
+                    screen_data = stream.review_data
+                    screen_selection = None
+                    screen_status = "Reading the completed game's move list"
+                    if screen_data.startswith(b"+"):
+                        try:
+                            screen_selection = ReviewSelection(GameReview(screen_data[1:].decode()), None)
+                        except ValueError:
+                            screen_status = "The move list could not be verified."
+                    elif screen_data:
+                        screen_status = screen_data.decode(errors="replace")
+
+                with self.control:
+                    manual_review = self.review
+                requested_review = manual_review or screen_selection
+                if requested_review is not current_review:
+                    current_review = requested_review
+                    review_tracker = ReviewTracker(current_review) if current_review else None
+                    tracker = PositionTracker()
+                    orientation = Orientation()
+                    pending_calibration = None
+                    analyzer.submit(None)
+                    publish(Tracking("Review · waiting for the selected board" if current_review
+                                     else "Waiting for the board"))
+
                 grid_missing_since = None
                 if bounds != background_bounds:
                     background_bounds = bounds
@@ -269,7 +292,11 @@ class CaptureWorker(QThread):
                     recognition_ms = (time.perf_counter() - started) * 1000
                     unknown = int((squares == "?").sum())
                     start_tracking = time.perf_counter()
-                    if review_tracker is not None:
+                    if self.screen_review and review_tracker is None:
+                        status = Tracking(screen_status)
+                        fen = None
+                        board = None
+                    elif review_tracker is not None:
                         status, orientation.black = review_tracker.observe(
                             orientation.placements_for(squares), captured_at=captured_at,
                             motion=recognizer.motion
@@ -291,10 +318,10 @@ class CaptureWorker(QThread):
                         board = tracker.board
                     tracking_ms = (time.perf_counter() - start_tracking) * 1000
                     with self.control:
-                        if self.review is current_review:
+                        if self.review is manual_review:
                             analyzer.submit(fen, board=board, fresh_until=captured_at + MAX_FRAME_AGE)
                     publish(status, unknown)
-                    if status.fen and not status.game_over and save_recognizer:
+                    if save_recognizer and (self.screen_review or (status.fen and not status.game_over)):
                         save_recognizer = False
                         try:
                             recognizer.save(profile)
@@ -302,8 +329,9 @@ class CaptureWorker(QThread):
                             self.report.emit(f"Calibration usable for this session · {error}")
                     measurements.append((age * 1000, prep_ms, recognition_ms, tracking_ms))
                 else:
-                    if review_tracker is not None:
-                        publish(Tracking("Review · show the starting board to calibrate this theme"))
+                    if self.screen_review or review_tracker is not None:
+                        publish(Tracking("Review · show the starting board to calibrate this theme"
+                                         if review_tracker is not None else screen_status))
                     measurements.append((age * 1000, prep_ms, 0, 0))
 
                 elapsed = now - last_stats

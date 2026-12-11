@@ -2,6 +2,8 @@
 
 ## Unreleased · v1.0 stability repair
 
+- Start Analysis defaults to full-monitor review. It reads visible completed-game move lists locally and verifies the result and reconstructed board before requesting analysis.
+
 - Refine rough selections against the native 8 × 8 grid before recognition. Share those bounds with the click-through overlay.
 - Require initial orientation to agree with visible piece colours. Allow Black to attach after a unique first White move once the user verifies the actual move list.
 - Distinguish foreground movement from board background changes. Continue to suppress analysis while the board or history is uncertain.

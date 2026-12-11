@@ -9,17 +9,21 @@ BOARD_PIXELS = 512
 FRAME_BYTES = BOARD_PIXELS ** 2 * 3
 HEADER = struct.Struct("<df4i")  # timestamp, preparation ms, native board rectangle
 PACKET_BYTES = HEADER.size + FRAME_BYTES
+REVIEW_BYTES = 8192
 CAPTURE_HZ = 30
 MAX_FRAME_AGE = 0.35
 
 
-def run(region):
+def run(region, *, screen_review=False):
     os.environ["QT_QPA_PLATFORM"] = "wayland"
     os.environ["QT_MEDIA_BACKEND"] = "ffmpeg"
 
+    import hashlib
+    import subprocess
     import cv2
     import numpy as np
     from board_alignment import find_board, grid_intact
+    from screen_moves import move_panel, ocr_config, read_panel, ScreenHistory
     from PySide6.QtCore import QTimer
     from PySide6.QtGui import QImage
     from PySide6.QtMultimedia import QMediaCaptureSession, QScreenCapture, QVideoSink
@@ -45,6 +49,11 @@ def run(region):
     session.setVideoSink(sink)
 
     packets = queue.Queue(maxsize=1)
+    scans = queue.Queue(maxsize=1)
+    reading = None
+    queued_scan = None
+    visible_panel = None
+    stable_since = 0.0
     next_frame = 0.0
 
     def send_frames():
@@ -58,8 +67,36 @@ def run(region):
 
     Thread(target=send_frames, daemon=True, name="chesslens-frame-pipe").start()
 
+    def read_moves():
+        nonlocal reading
+        try:
+            binary, language = ocr_config()
+        except (OSError, ValueError, subprocess.SubprocessError):
+            reading = (None, b"Install Tesseract and a language pack for screen review.")
+            return
+        while True:
+            key, panel = scans.get()
+            try:
+                result, rows = read_panel(panel, binary=binary, language=language)
+                pgn = ScreenHistory(result, rows).to_pgn().encode("utf-8")
+                if len(pgn) >= REVIEW_BYTES:
+                    raise ValueError("The move list is too long for screen review.")
+                reading = (key, b"+" + pgn)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                reading = (key, str(error).encode("utf-8")[:REVIEW_BYTES])
+
+    if screen_review:
+        Thread(target=read_moves, daemon=True, name="chesslens-move-reader").start()
+
+    def send_packet(timestamp, duration, bounds, pixels, metadata=b""):
+        packet = HEADER.pack(timestamp, duration, *bounds) + pixels
+        if screen_review:
+            packet += metadata.ljust(REVIEW_BYTES, b"\0")
+        packets.put_nowait(packet)
+
     def receive_frame(frame):
         nonlocal next_frame, aligned, proposed, next_probe, missing_sent, rough
+        nonlocal queued_scan, visible_panel, stable_since
         started = time.monotonic()
         if not frame.isValid() or started < next_frame or packets.full():
             return
@@ -84,15 +121,15 @@ def run(region):
                 aligned = None
                 proposed = None
             if aligned is None:
-                candidate = find_board(matrix, rough)
-                if candidate is None:
+                candidate = find_board(matrix, rough, wider=True) if screen_review else find_board(matrix, rough)
+                if candidate is None and not screen_review:
                     candidate = find_board(matrix, rough, wider=True)
                 if candidate is not None and candidate == proposed:
                     aligned = candidate
                 proposed = candidate
         if aligned is None:
             if not missing_sent:
-                packets.put_nowait(HEADER.pack(started, 0.0, 0, 0, 0, 0) + empty)
+                send_packet(started, 0.0, (0, 0, 0, 0), empty)
                 missing_sent = True
             return
 
@@ -100,8 +137,24 @@ def run(region):
         board = matrix[by:by + bh, bx:bx + bw]
         interpolator = cv2.INTER_AREA if min(bw, bh) >= BOARD_PIXELS else cv2.INTER_LINEAR
         pixels = cv2.resize(board, (BOARD_PIXELS, BOARD_PIXELS), interpolation=interpolator).tobytes()
+        metadata = b""
+        if screen_review:
+            panel = move_panel(matrix, aligned)
+            key = hashlib.blake2s(panel.tobytes()).digest()
+            if key != visible_panel:
+                visible_panel = key
+                stable_since = started
+            latest = reading
+            if latest is not None and latest[0] is None:
+                metadata = latest[1]
+            else:
+                if key != queued_scan and started - stable_since >= 0.35 and not scans.full():
+                    scans.put_nowait((key, panel.copy()))
+                    queued_scan = key
+                if latest is not None and latest[0] == key:
+                    metadata = latest[1]
         duration = (time.monotonic() - started) * 1000
-        packets.put_nowait(HEADER.pack(started, duration, left + bx, top + by, bw, bh) + pixels)
+        send_packet(started, duration, (left + bx, top + by, bw, bh), pixels, metadata)
         missing_sent = False
 
     def error_occurred(_error, message):
