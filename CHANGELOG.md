@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased · v1.0 stability repair
+
+- Refine rough selections against the native 8 × 8 grid before recognition. Share those bounds with the click-through overlay.
+- Require initial orientation to agree with visible piece colours. Allow Black to attach after a unique first White move once the user verifies the actual move list.
+- Distinguish foreground movement from board background changes. Continue to suppress analysis while the board or history is uncertain.
+- Added native-size alignment and opening regressions, including an opt-in replay of the user’s captured Black-side board.
+
 ## v1.0 · 2026-12-11
 
 - Reduced the interface to Select Region and Start/Stop Analysis. Calibration runs automatically on the initial board when a usable saved profile is unavailable.

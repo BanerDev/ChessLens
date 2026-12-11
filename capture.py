@@ -13,10 +13,10 @@ import numpy as np
 from PySide6.QtCore import QThread, Signal
 
 from practice_engine import PracticeEngine
-from recognition import (BoardRecognizer, Orientation,
+from recognition import (BoardRecognizer, Orientation, calibration_is_black,
                          remove_overlay_tints, screen_square, OVERLAY_BGR,
                          START_POSITION, to_placement)
-from tracker import PositionTracker, SETTLE_SECONDS, Tracking
+from tracker import PositionTracker, SETTLE_SECONDS, Tracking, WHITE_OPENINGS
 from wayland_capture import BOARD_PIXELS, HEADER, MAX_FRAME_AGE, PACKET_BYTES
 
 ROOT = Path(__file__).resolve().parent
@@ -43,9 +43,9 @@ class FrameStream:
         offset = (count - 1) * PACKET_BYTES
         packet = bytes(self.buffer[offset:offset + PACKET_BYTES])
         del self.buffer[:count * PACKET_BYTES]
-        timestamp, prep_ms = HEADER.unpack_from(packet)
+        timestamp, prep_ms, *bounds = HEADER.unpack_from(packet)
         frame = np.frombuffer(packet, dtype=np.uint8, offset=HEADER.size)
-        return (timestamp, prep_ms, frame.reshape(BOARD_PIXELS, BOARD_PIXELS, 3)), count
+        return (timestamp, prep_ms, frame.reshape(BOARD_PIXELS, BOARD_PIXELS, 3), tuple(bounds)), count
 
 
 class CaptureWorker(QThread):
@@ -53,6 +53,7 @@ class CaptureWorker(QThread):
     board_report = Signal(object, object, int)
     engine_report = Signal(object)
     capture_ended = Signal()
+    board_bounds = Signal(object)
 
     def __init__(self, region):
         super().__init__()
@@ -62,6 +63,8 @@ class CaptureWorker(QThread):
         self.control = Lock()
         self.overlay_current = ()
         self.overlay_recent = {}
+        self.opening_offer = None
+        self.confirmed_opening = None
 
     def set_analysis_enabled(self, enabled):
         with self.control:
@@ -72,6 +75,11 @@ class CaptureWorker(QThread):
     def result_is_current(self, result):
         with self.control:
             return self.analyzer is not None and self.analyzer.is_current(result)
+
+    def confirm_opening(self, move):
+        with self.control:
+            if move == self.opening_offer:
+                self.confirmed_opening = move
 
     def set_overlay_move(self, move, black):
         with self.control:
@@ -108,7 +116,9 @@ class CaptureWorker(QThread):
         calibration_since = None
         pending_calibration = None
         next_calibration = 0.0
+        save_recognizer = False
         last_timestamp = -float("inf")
+        board_bounds = None
         expired = False
         last_status = None
         last_stats = time.monotonic()
@@ -121,6 +131,10 @@ class CaptureWorker(QThread):
 
         def publish(status, unknown=0):
             nonlocal last_status
+            with self.control:
+                if status.opening_move != self.opening_offer:
+                    self.opening_offer = status.opening_move
+                    self.confirmed_opening = None
             details = (status, orientation.black, unknown)
             if details != last_status:
                 last_status = details
@@ -133,13 +147,13 @@ class CaptureWorker(QThread):
             )
             fd = process.stdout.fileno()
             self.report.emit("Share the selected monitor in KDE")
-            publish(Tracking("Show the starting board for automatic calibration"))
+            publish(Tracking("Finding the 8 × 8 board inside the selected region"))
 
             while not self.isInterruptionRequested():
                 ready, _, _ = select.select([fd], [], [], 0.025)
                 now = time.monotonic()
                 if not ready:
-                    if last_timestamp != -float("inf") and now - last_timestamp > MAX_FRAME_AGE and not expired:
+                    if board_bounds is not None and now - last_timestamp > MAX_FRAME_AGE and not expired:
                         expired = True
                         pending_calibration = None
                         analyzer.submit(None)
@@ -152,7 +166,7 @@ class CaptureWorker(QThread):
                 decoded, count = stream.receive(chunk)
                 if decoded is None:
                     continue
-                captured_at, prep_ms, frame = decoded
+                captured_at, prep_ms, frame, bounds = decoded
                 received += count
                 now = time.monotonic()
                 age = now - captured_at
@@ -164,28 +178,46 @@ class CaptureWorker(QThread):
 
                 last_timestamp = captured_at
                 expired = False
+                if not bounds[2] or not bounds[3]:
+                    if board_bounds is not None:
+                        board_bounds = None
+                        self.board_bounds.emit(None)
+                    pending_calibration = None
+                    analyzer.submit(None)
+                    publish(tracker.invalidate("Waiting for a clear 8 × 8 grid"))
+                    continue
+                if bounds != board_bounds:
+                    board_bounds = bounds
+                    analyzer.submit(None)
+                    tracker.invalidate("Waiting for the aligned board to settle")
+                    pending_calibration = None
+                    self.board_bounds.emit(bounds)
+
                 started = time.perf_counter()
                 frame = remove_overlay_tints(frame, self.visible_highlights(captured_at))
 
                 squares = recognizer.scan(frame) if recognizer is not None else None
+                opening_side = None
                 if orientation.black is None:
+                    try:
+                        opening_side = calibration_is_black(frame)
+                    except ValueError:
+                        pass
                     # A saved profile that clearly sees a different position must
                     # not relabel that position as the starting board.
                     can_calibrate = squares is None or "?" in squares
                     if pending_calibration is not None:
                         placement, unknown = pending_calibration.read(frame)
+                        opening = opening_side is True and placement[::-1] in WHITE_OPENINGS
                         if (not can_calibrate or unknown or pending_calibration.motion
-                                or placement not in START_PLACEMENTS):
+                                or (placement not in START_PLACEMENTS and not opening)):
                             pending_calibration = None
                         elif captured_at - calibration_since >= SETTLE_SECONDS:
                             recognizer = pending_calibration
                             pending_calibration = None
                             squares = recognizer.scan(frame)
-                            try:
-                                recognizer.save(profile)
-                            except OSError as error:
-                                self.report.emit(f"Calibration usable for this session · {error}")
-                    elif can_calibrate and captured_at >= next_calibration:
+                            save_recognizer = True
+                    elif can_calibrate and opening_side is not None and captured_at >= next_calibration:
                         next_calibration = captured_at + 0.25
                         try:
                             pending_calibration = BoardRecognizer.calibrate(frame)
@@ -196,16 +228,25 @@ class CaptureWorker(QThread):
                 if squares is not None:
                     recognition_ms = (time.perf_counter() - started) * 1000
                     unknown = int((squares == "?").sum())
-                    placement = orientation.canonical(squares, tracker.board.board_fen())
+                    placement = orientation.canonical(squares, tracker.board.board_fen(), opening_side=opening_side)
+                    with self.control:
+                        confirmed_opening = self.confirmed_opening
                     start_tracking = time.perf_counter()
                     status = (
-                        tracker.observe(placement, unknown, captured_at=captured_at, motion=recognizer.motion)
+                        tracker.observe(placement, unknown, captured_at=captured_at, motion=recognizer.motion,
+                                        black=orientation.black is True, confirmed_opening=confirmed_opening)
                         if placement is not None else tracker.invalidate("Show a clear starting board to detect orientation")
                     )
                     tracking_ms = (time.perf_counter() - start_tracking) * 1000
                     fen = analysis_fen(status, tracker.board.turn, orientation.black)
                     analyzer.submit(fen, board=tracker.board, fresh_until=captured_at + MAX_FRAME_AGE)
                     publish(status, unknown)
+                    if tracker.synced and save_recognizer:
+                        save_recognizer = False
+                        try:
+                            recognizer.save(profile)
+                        except OSError as error:
+                            self.report.emit(f"Calibration usable for this session · {error}")
                     measurements.append((age * 1000, prep_ms, recognition_ms, tracking_ms))
                 else:
                     measurements.append((age * 1000, prep_ms, 0, 0))

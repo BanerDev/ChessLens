@@ -5,7 +5,7 @@ from PySide6.QtCore import QCoreApplication, QPoint, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QCursor, QPainter, QRegion
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
-    QApplication, QHBoxLayout, QLabel, QPushButton, QRubberBand, QVBoxLayout, QWidget,
+    QApplication, QHBoxLayout, QLabel, QMessageBox, QPushButton, QRubberBand, QVBoxLayout, QWidget,
 )
 
 from capture import CaptureWorker
@@ -124,6 +124,10 @@ class ChessLens(QWidget):
     def __init__(self):
         super().__init__()
         self.overlay = None
+        self.aligned = False
+        self.opening_status = None
+        self.opening_dialog = None
+        self.declined_opening = None
         self.selector = None
         self.worker = None
         self.enabled = False
@@ -246,15 +250,25 @@ class ChessLens(QWidget):
                     break
         self.overlay = Overlay(region)
         self.status.setText(f"Selected board · {region.width()} × {region.height()}")
-        self.worker = CaptureWorker(region.translated(-screen.topLeft()).getRect())
+        self.worker = CaptureWorker((*region.translated(-screen.topLeft()).getRect(), screen.width(), screen.height()))
         self.overlay.move_changed.connect(self.worker.set_overlay_move)
         self.worker.report.connect(self.capture_report)
         self.worker.board_report.connect(self.board_report)
+        self.worker.board_bounds.connect(self.align_overlay)
         self.worker.engine_report.connect(self.engine_report)
         self.worker.capture_ended.connect(self.capture_ended)
         self.worker.finished.connect(self.capture_finished)
         self.worker.start()
         self.set_controls(True)
+
+    def align_overlay(self, bounds):
+        if self.sender() is not self.worker or self.overlay is None:
+            return
+        self.aligned = bounds is not None
+        self.overlay.set_move(None)
+        if self.aligned:
+            screen = QApplication.primaryScreen().geometry()
+            self.overlay.setGeometry(QRect(*bounds).translated(screen.topLeft()))
 
     def capture_report(self, message):
         if self.sender() is self.worker:
@@ -270,13 +284,42 @@ class ChessLens(QWidget):
         suffix = f" · {unknown} uncertain" if unknown else ""
         self.details.setText(side + result.message + suffix)
         self.details.setToolTip(result.fen or result.message)
+        self.opening_status = result if result.opening_move else None
+        if self.opening_dialog is not None and self.opening_status is None:
+            self.opening_dialog.reject()
+        self.ask_opening_confirmation()
+
+    def ask_opening_confirmation(self):
+        status = self.opening_status
+        worker = self.worker
+        if (status is None or worker is None or not self.enabled or self.opening_dialog is not None
+                or status.opening_move == self.declined_opening):
+            return
+        dialog = QMessageBox(self)
+        self.opening_dialog = dialog
+        dialog.setWindowTitle("Verify the opening move")
+        dialog.setText(status.message + ".")
+        dialog.setInformativeText("Check the practice board’s move list before confirming.")
+        dialog.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        dialog.setDefaultButton(QMessageBox.StandardButton.No)
+
+        def completed(answer):
+            self.opening_dialog = None
+            if answer == QMessageBox.StandardButton.Yes and worker is self.worker:
+                worker.confirm_opening(status.opening_move)
+            else:
+                self.declined_opening = status.opening_move
+            dialog.deleteLater()
+
+        dialog.finished.connect(completed)
+        dialog.open()
 
     def engine_report(self, result):
         if (self.sender() is self.worker and self.enabled
                 and self.worker.result_is_current(result)):
             self.analysis_status.setText(result.text)
             if self.overlay is not None:
-                self.overlay.set_move(result.move)
+                self.overlay.set_move(result.move if self.aligned else None)
 
     def toggle_analysis(self):
         if self.closing or self.reselecting or self.worker is None or not self.worker.isRunning():
@@ -288,9 +331,13 @@ class ChessLens(QWidget):
             self.worker.set_analysis_enabled(True)
             self.analysis_button.setText("Stop Analysis")
             self.analysis_status.setText("Waiting for a verified position on your turn")
+            self.declined_opening = None
+            self.ask_opening_confirmation()
 
     def stop_analysis(self):
         self.enabled = False
+        if self.opening_dialog is not None:
+            self.opening_dialog.reject()
         if self.worker is not None:
             self.worker.set_analysis_enabled(False)
         if self.overlay is not None:
@@ -309,6 +356,9 @@ class ChessLens(QWidget):
         self.stop_analysis()
         self.worker.deleteLater()
         self.worker = None
+        self.aligned = False
+        self.opening_status = None
+        self.declined_opening = None
         if self.overlay is not None:
             self.overlay.close()
             self.overlay.deleteLater()

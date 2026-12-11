@@ -48,7 +48,7 @@ def synthetic_board(board, *, black=False):
 class CaptureTests(unittest.TestCase):
     def test_transport_retains_partial_packet_and_uses_latest(self):
         def packet(timestamp, value):
-            return HEADER.pack(timestamp, 2.5) + bytes([value]) * FRAME_BYTES
+            return HEADER.pack(timestamp, 2.5, 55, 74, 1217, 1217) + bytes([value]) * FRAME_BYTES
         stream = FrameStream()
         old, new, tail = packet(1, 13), packet(2, 42), packet(3, 28)
         self.assertEqual(stream.receive(old[:45]), (None, 0))
@@ -56,6 +56,7 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(count, 2)
         self.assertEqual(decoded[:2], (2, 2.5))
         self.assertTrue((decoded[2] == 42).all())
+        self.assertEqual(decoded[3], (55, 74, 1217, 1217))
         decoded, count = stream.receive(tail[100:])
         self.assertEqual(count, 1)
         self.assertEqual(decoded[0], 3)
@@ -70,7 +71,7 @@ class RecognitionTests(unittest.TestCase):
                 self.assertEqual(calibration_is_black(frame), black)
                 recognizer = BoardRecognizer(frame, black=black)
                 orientation = Orientation()
-                observed = orientation.canonical(recognizer.scan(frame), board.board_fen())
+                observed = orientation.canonical(recognizer.scan(frame), board.board_fen(), opening_side=black)
                 self.assertEqual(observed, chess.STARTING_BOARD_FEN)
                 self.assertEqual(orientation.black, black)
                 moved = board.copy()
@@ -246,7 +247,7 @@ class ReleasePracticeTests(unittest.TestCase):
                         frame = synthetic_board(board, black=black)
                         for offset in (0.0, 0.04, 0.14):
                             squares = recognizer.scan(frame)
-                            placement = orientation.canonical(squares, tracker.board.board_fen())
+                            placement = orientation.canonical(squares, tracker.board.board_fen(), opening_side=black)
                             result = tracker.observe(placement, motion=recognizer.motion,
                                                      captured_at=timestamp + offset)
                         timestamp += 0.2
@@ -329,11 +330,11 @@ class ReleasePracticeTests(unittest.TestCase):
             frame = synthetic_board(board, black=black)
             if black:
                 before = tracker.board
-                placement = orientation.canonical(recognizer.scan(synthetic_board(before, black=True)), before.board_fen())
+                placement = orientation.canonical(recognizer.scan(synthetic_board(before, black=True)), before.board_fen(), opening_side=True)
                 self.assertEqual(placement, before.board_fen())
             for offset in (0.0, 0.04, 0.14):
                 squares = recognizer.scan(frame)
-                placement = orientation.canonical(squares, tracker.board.board_fen())
+                placement = orientation.canonical(squares, tracker.board.board_fen(), opening_side=black)
                 result = tracker.observe(placement, captured_at=timestamp + offset, motion=recognizer.motion)
             self.assertEqual(result.fen, board.fen(en_passant="fen"))
             self.assertEqual(orientation.black, black)
@@ -354,7 +355,7 @@ class ReleasePracticeTests(unittest.TestCase):
             results = []
             for stamp, frame in times:
                 squares = recognizer.scan(frame)
-                placement = orientation.canonical(squares, tracker.board.board_fen())
+                placement = orientation.canonical(squares, tracker.board.board_fen(), opening_side=black)
                 status = tracker.observe(placement, int((squares == "?").sum()),
                                          captured_at=stamp, motion=recognizer.motion)
                 results.append(status.fen)

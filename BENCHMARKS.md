@@ -74,3 +74,13 @@ The same 30 Hz replay compared v1.0 with the prior audited version. The release 
 The v1.0 replay sustained 29.9 iterations/s at 0.9% of one core and 165.0 MiB RSS. The previous steady-frame run used 1.6% and 165.6 MiB. Idle replay-process CPU remained 0.4%. Replay excludes PipeWire and Stockfish resource usage.
 
 A second live KDE run used the offline board from Black’s perspective with a fresh calibration path. The two physical Ctrl+Alt+A presses started and stopped analysis. ChessLens tracked `e2e4` and `e7e5`, showed a response only on Black’s turn, and removed the highlight during White’s turn and after stopping. The capture worker shut down cleanly. Delivered capture remained near 25 FPS. This smoke run preceded the last OpenCV tuning. The final performance figures above come from offline replay.
+
+## Post-v1.0 KDE alignment validation
+
+The user’s Black-side board at the starting position after `1.d4` was captured through KDE ScreenCast on HDMI-A-1, at 2560 × 1440, 144 Hz and 100% scaling. The native checkerboard was 1216 × 1216 pixels at desktop coordinates (513, 151). Resizing the unrefined diagnostic rectangle to 512 × 512 produced 14–15 unknown squares under the saved v1.0 recognizer. Cropping to the checkerboard first reduced that count to zero. v1.0 still did not identify the orientation because its initial reference only accepted the unchanged starting diagram.
+
+In the live repair test, the user selected a different rough rectangle. ChessLens recovered the same board bounds, indicated Black, and waited for confirmation of the one-move history. After confirmation it painted `g8f6` using 152-pixel cells. The user confirmed that both highlights landed on the correct squares. ChessLens tracked the practice game through `9...Nbd7`. When something covered the board or it left the selected region, recommendations stopped.
+
+A separate offline board renderer used the piece appearance from the user’s capture and displayed a 1216 × 1216 board on the same KDE desktop. The capture, alignment, recognition, tracking and overlay path verified 73 positions across a complete castling-and-capture game in each orientation, an en passant sequence, and an underpromotion with capture. Native geometry matched the renderer throughout the successful run. An earlier run identified a near-square false match during portal startup. Aspect checks and agreement across two probes were added before the successful run.
+
+The alignment regression also covers sizes 352, 512, 799, 1216 and 1217, checking all 64 squares in both orientations. The optional board-only fixture runs with `CHESSLENS_BLACK_CAPTURE=/path/to/capture.png .venv/bin/python -m unittest discover -s tests -v`. The user’s image remains outside Git.

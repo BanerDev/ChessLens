@@ -6,11 +6,29 @@ import chess
 SETTLE_SECONDS = 0.080
 
 
+def initial_white_moves():
+    board = chess.Board()
+    positions = {}
+    ambiguous = set()
+    for move in list(board.legal_moves):
+        board.push(move)
+        placement = board.board_fen()
+        if placement in positions:
+            ambiguous.add(placement)
+        positions[placement] = move
+        board.pop()
+    return {placement: move for placement, move in positions.items() if placement not in ambiguous}
+
+
+WHITE_OPENINGS = initial_white_moves()
+
+
 @dataclass(frozen=True)
 class Tracking:
     message: str
     fen: str | None = None
     game_over: bool = False
+    opening_move: str | None = None
 
 
 def placement_key(board):
@@ -67,14 +85,15 @@ class PositionTracker:
         self.result = Tracking(message)
         return self.result
 
-    def observe(self, placement, unknown=0, *, captured_at, motion=False):
+    def observe(self, placement, unknown=0, *, captured_at, motion=False, black=False, confirmed_opening=None):
         if captured_at <= self.last_observed:
             return self.result
         self.last_observed = captured_at
 
         if unknown or "?" in placement:
             return self.invalidate("Waiting for a clear board")
-        if not self.synced and placement != chess.STARTING_BOARD_FEN:
+        opening = WHITE_OPENINGS.get(placement) if black and not self.synced else None
+        if not self.synced and placement != chess.STARTING_BOARD_FEN and opening is None:
             return self.invalidate("Show the standard starting position")
 
         if motion:
@@ -92,6 +111,14 @@ class PositionTracker:
             return self.result
         if captured_at - self.pending_since < SETTLE_SECONDS:
             return self.result
+
+        if opening is not None:
+            uci = opening.uci()
+            if uci != confirmed_opening:
+                san = self.board.san(opening)
+                self.result = Tracking(f"Confirm the move list contains only 1. {san}", opening_move=uci)
+                return self.result
+            self.board.push(opening)
 
         if self.synced and placement != current:
             if placement != self.rejected:

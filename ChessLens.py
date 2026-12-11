@@ -11,7 +11,7 @@ def main():
     if python.is_file() and Path(sys.prefix).resolve() != venv:
         os.execv(str(python), [str(python), __file__, *sys.argv[1:]])
 
-    if len(sys.argv) == 6 and sys.argv[1] == "--capture-helper":
+    if len(sys.argv) == 8 and sys.argv[1] == "--capture-helper":
         from wayland_capture import run
         return run(tuple(map(int, sys.argv[2:])))
 

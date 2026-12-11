@@ -2,13 +2,17 @@
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+import chess
 import cv2
 import numpy as np
+
+from tracker import WHITE_OPENINGS
 
 START_POSITION = "rnbqkbnr" + "pppppppp" + "." * 32 + "PPPPPPPP" + "RNBQKBNR"
 OVERLAY_BGR = ((255, 255, 0), (255, 0, 255))
 OVERLAY_ALPHA = 89
 LIGHT_TILES = np.indices((8, 8)).sum(axis=0) % 2 == 0
+START_OCCUPIED = np.array(list(START_POSITION)) != "."
 
 
 def tiles_of(frame):
@@ -43,6 +47,10 @@ def calibration_is_black(frame):
     if abs(difference) < 30:
         raise ValueError("Calibration cannot distinguish White and Black")
     return difference > 0
+
+
+def screen_index(square):
+    return (7 - chess.square_rank(square)) * 8 + chess.square_file(square)
 
 
 def screen_square(square, black=False):
@@ -106,7 +114,35 @@ class BoardRecognizer:
     def calibrate(cls, frame):
         """Build templates only from a frame consistent with the initial setup."""
         black = calibration_is_black(frame)
-        candidate = cls(frame, black=black)
+        features = extract_features(tiles_of(frame).reshape(64, 64, 64, 3))
+        if black:
+            features = features[::-1].copy()
+        area = features[:, ::2].mean(axis=1)
+        occupied = area >= 0.12
+        if np.any(area[~occupied] > 0.035):
+            raise ValueError("Calibration needs a clear board")
+
+        opening = None
+        if not np.array_equal(occupied, START_OCCUPIED):
+            if black:
+                for placement, move in WHITE_OPENINGS.items():
+                    start = screen_index(move.from_square)
+                    end = screen_index(move.to_square)
+                    target = START_OCCUPIED.copy()
+                    target[start], target[end] = False, True
+                    if np.array_equal(target, occupied):
+                        opening = placement
+                        features[[start, end]] = features[[end, start]]
+                        break
+            if opening is None:
+                raise ValueError("Calibration needs the standard starting position or White’s first move")
+
+        candidate = cls.__new__(cls)
+        candidate._load_templates(features)
+        squares = candidate.scan(frame)
+        placement = to_placement(squares[::-1] if black else squares)
+        if placement != (opening or chess.STARTING_BOARD_FEN):
+            raise ValueError("Calibration cannot distinguish all opening pieces")
         # A template cannot validate its own label. Test duplicated starting
         # pieces against the other examples of that piece and its alternatives.
         for index, template in enumerate(candidate.pieces):
@@ -159,6 +195,7 @@ class BoardRecognizer:
         self.previous = None
         self.motion = False
         self.squares = np.full(64, "?")
+        self.foreground = None
 
     def classify(self, features):
         area = features[:, ::2].mean(axis=1)
@@ -184,16 +221,20 @@ class BoardRecognizer:
                 (cv2.countNonZero(tile.reshape(56, -1)) != 0 for row in inner for tile in row),
                 dtype=bool, count=64,
             )
-            if changed.any():
-                # Ignore small rounding differences from inverting an overlay tint.
-                moving = cv2.compare(inner[changed.reshape(8, 8)].reshape(-1, 56 * 3), 18, cv2.CMP_GT)
-                self.motion = cv2.countNonZero(moving) >= 90
         else:
             changed = np.ones(64, dtype=bool)
 
         if changed.any():
             selected = tiles_of(frame)[changed.reshape(8, 8)]
-            self.squares[changed] = self.classify(extract_features(selected))
+            features = extract_features(selected)
+            foreground = features[:, ::2]
+            if self.foreground is None:
+                self.foreground = foreground.copy()
+            else:
+                displacement = np.abs(foreground - self.foreground[changed]).mean(axis=1)
+                self.motion = bool(np.any(displacement > 0.025))
+                self.foreground[changed] = foreground
+            self.squares[changed] = self.classify(features)
         self.previous = frame.copy()
         return self.squares.copy()
 
@@ -208,12 +249,17 @@ class Orientation:
         self.previous = None
         self.placements = None
 
-    def canonical(self, squares, tracked_placement):
+    def canonical(self, squares, tracked_placement, *, opening_side=None):
         if self.previous is None or not np.array_equal(squares, self.previous):
             self.previous = squares.copy()
             self.placements = to_placement(squares), to_placement(squares[::-1])
         white, black = self.placements
-        if white != black:
+        if self.black is None:
+            if opening_side is True and (black == tracked_placement or black in WHITE_OPENINGS):
+                self.black = True
+            elif opening_side is False and white == tracked_placement:
+                self.black = False
+        elif white != black:
             if white == tracked_placement:
                 self.black = False
             elif black == tracked_placement:
