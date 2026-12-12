@@ -164,6 +164,36 @@ class ScreenMovesTests(unittest.TestCase):
                     feed(bot_metadata, 13)
                     self.assertEqual(heads[-1], board.fen())
                     self.assertIn("Bot game · 2...Nc6 · White to move", window.details.text())
+                    # A premove and the bot reply arrive between frames, while
+                    # the sidebar no longer exposes a readable first row.
+                    board.push_san("e3")
+                    board.push_san("e5")
+                    pixels = synthetic_board(board).tobytes()
+                    feed(b"@", 12)
+                    self.assertEqual(heads[-1], board.fen(en_passant="fen"))
+                    # Three unseen plies exceed the bounded legal search.
+                    # Independently matching the complete sidebar restores it.
+                    for san in ("Be2", "Nf6", "O-O"):
+                        board.push_san(san)
+                    pixels = synthetic_board(board).tobytes()
+                    feed(b"@Move 1 is outside the panel", 10)
+                    self.assertIsNone(heads[-1])
+                    self.assertIn("Uncertain", window.details.text())
+                    board.push_san("Be7")
+                    pixels = synthetic_board(board).tobytes()
+                    rows.extend([[("e3", False), ("e5", False)],
+                                 [("e2", True), ("f6", True)],
+                                 [("O-O", False), ("e7", True)]])
+                    feed(b"*" + json.dumps(rows).encode(), 13)
+                    self.assertEqual(heads[-1], board.fen(en_passant="fen"))
+                    board.reset()
+                    pixels = synthetic_board(board, black=True).tobytes()
+                    feed(b"@", 12)
+                    self.assertIsNone(heads[-1])
+                    board.push_san("d4")
+                    pixels = synthetic_board(board, black=True).tobytes()
+                    feed(b"@", 12)
+                    self.assertEqual(heads[-1], board.fen(en_passant="fen"))
                     feed(b"", 4)
                     self.assertIsNone(heads[-1])
                 finally:

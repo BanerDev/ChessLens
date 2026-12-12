@@ -52,6 +52,7 @@ def run(region, *, screen_review=False):
     packets = queue.Queue(maxsize=1)
     scans = queue.Queue(maxsize=1)
     reading = None
+    bot_identity = None
     queued_scan = None
     visible_panel = None
     stable_since = 0.0
@@ -69,16 +70,18 @@ def run(region, *, screen_review=False):
     Thread(target=send_frames, daemon=True, name="chesslens-frame-pipe").start()
 
     def read_moves():
-        nonlocal reading
+        nonlocal reading, bot_identity
         try:
             binary, language = ocr_config()
         except (OSError, ValueError, subprocess.SubprocessError):
             reading = (None, b"Install Tesseract and a language pack for screen review.")
             return
         while True:
-            key, panel, markers = scans.get()
+            key, identity, panel, markers = scans.get()
             try:
-                bot_game = is_bot_game(markers, binary, language)
+                if bot_identity is None or bot_identity[0] != identity:
+                    bot_identity = (identity, is_bot_game(markers, binary, language))
+                bot_game = bot_identity[1]
                 result, rows = read_panel(panel, binary=binary, language=language, bot_game=bot_game)
                 payload = (b"*" + json.dumps(rows, separators=(",", ":")).encode("utf-8")
                            if result == "*" else b"+" + ScreenHistory(result, rows).to_pgn().encode("utf-8"))
@@ -86,7 +89,8 @@ def run(region, *, screen_review=False):
                     raise ValueError("The move list is too long for screen review.")
                 reading = (key, payload)
             except (OSError, ValueError, subprocess.SubprocessError) as error:
-                reading = (key, str(error).encode("utf-8")[:REVIEW_BYTES])
+                prefix = b"@" if bot_identity == (identity, True) else b""
+                reading = (key, (prefix + str(error).encode("utf-8"))[:REVIEW_BYTES])
 
     if screen_review:
         Thread(target=read_moves, daemon=True, name="chesslens-move-reader").start()
@@ -144,10 +148,14 @@ def run(region, *, screen_review=False):
         if screen_review:
             panel = move_panel(matrix, aligned)
             markers = bot_markers(matrix, aligned)
-            fingerprint = hashlib.blake2s(panel.tobytes())
+            fingerprint = hashlib.blake2s()
             for marker in markers:
                 fingerprint.update(marker.tobytes())
+            identity = fingerprint.digest()
+            fingerprint.update(panel.tobytes())
             key = fingerprint.digest()
+            if bot_identity == (identity, True):
+                metadata = b"@"
             if key != visible_panel:
                 visible_panel = key
                 stable_since = started
@@ -156,7 +164,7 @@ def run(region, *, screen_review=False):
                 metadata = latest[1]
             else:
                 if key != queued_scan and started - stable_since >= 0.35 and not scans.full():
-                    scans.put_nowait((key, panel.copy(), tuple(marker.copy() for marker in markers)))
+                    scans.put_nowait((key, identity, panel.copy(), tuple(marker.copy() for marker in markers)))
                     queued_scan = key
                 if latest is not None and latest[0] == key:
                     metadata = latest[1]

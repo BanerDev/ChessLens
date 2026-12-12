@@ -83,8 +83,9 @@ class PracticeEngine:
         with self.condition:
             if self.closed or not self.enabled:
                 return
+            expired = self.fresh_until < time.monotonic()
             self.fresh_until = fresh_until
-            if fen == self.requested:
+            if fen == self.requested and not (fen and expired):
                 return
             self.requested = fen
             self.requested_board = board.copy() if fen and board is not None else None

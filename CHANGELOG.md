@@ -2,6 +2,7 @@
 
 ## Unreleased · v1.0 stability repair
 
+- Keep verified Play Bots history when the sidebar scrolls or changes. Reconcile a premove and reply seen together when the legal sequence is unique. Refresh engine analysis when capture resumes on the same position after its previous result expired.
 - Start Analysis defaults to full-monitor review. It reads completed-game move lists and verified Chess.com Play Bots pages locally, and checks the reconstructed position against the board before requesting analysis. OCR rank alternatives are checked against the rendered digits and ruled out by legal replay.
 
 - Refine rough selections against the native 8 × 8 grid before recognition. Share those bounds with the click-through overlay.

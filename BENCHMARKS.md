@@ -94,3 +94,7 @@ A live replay on HDMI-A-1 used the practice-board appearance from the earlier ca
 A live Black-side practice trace reproduced repeated loss of the recommendation after `Kxd8` was highlighted. The destination was already coloured by the practice board's last-move marker. The previous tint correction used only the standard checkerboard colour and left the ChessLens overlay in the recognition input, making the queen on d8 look absent or uncertain. The correction now estimates opacity using the last unobscured background of that square, and applies the inverse transform to the current frame.
 
 An offline replay used 77 verified positions from that live trace and the previously captured piece appearance. Across 114 frames with highlights rendered at three fade levels, the previous processing misread 24 and the corrected processing misread zero. A separate complete-game replay in both orientations deliberately overlapped ChessLens highlights with last-move colours. It reduced misreads from 39 to zero across 45 overlap frames.
+
+## Bot tracking repair
+
+The offline fixture benchmark measured 2.66 ms median and 2.87 ms p95 for tracking the start and two plies. Warm Stockfish response was 100.98 ms median. The steady-frame replay sustained 29.9 iterations/s at a 30 Hz target. These measurements exclude live Wayland capture and sidebar OCR.

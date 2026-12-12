@@ -125,6 +125,7 @@ class CaptureWorker(QThread):
                 self.report.emit(f"Saved calibration unavailable · {error}")
 
         stream = FrameStream(screen_review=self.screen_review)
+        bot_context = False
         screen_data = b""
         screen_selection = None
         screen_history = None
@@ -223,6 +224,12 @@ class CaptureWorker(QThread):
                     continue
                 if self.screen_review and stream.review_data != screen_data:
                     screen_data = stream.review_data
+                    was_bot = bot_context
+                    bot_context = screen_data[:1] in (b"*", b"@")
+                    if was_bot != bot_context:
+                        tracker = PositionTracker()
+                        orientation = Orientation()
+                        analyzer.submit(None)
                     screen_selection = None
                     screen_history = None
                     last_bot_positions = None
@@ -236,6 +243,8 @@ class CaptureWorker(QThread):
                                 screen_selection = ReviewSelection(GameReview(screen_data[1:].decode()), None)
                         except ValueError:
                             screen_status = "The move list could not be verified."
+                    elif screen_data.startswith(b"@"):
+                        screen_status = screen_data[1:].decode(errors="replace") or screen_status
                     elif screen_data:
                         screen_status = screen_data.decode(errors="replace")
 
@@ -255,9 +264,11 @@ class CaptureWorker(QThread):
                 frame = remove_overlay_tints(frame, self.visible_highlights(captured_at),
                                              clean_backgrounds=clean_backgrounds)
                 squares = recognizer.scan(frame) if recognizer is not None else None
-                if screen_history is not None and screen_selection is None and squares is not None:
-                    # Resolve OCR alternatives against two stable observations of
-                    # the independent board rather than guessing a rank or piece.
+                with self.control:
+                    manual_review = self.review
+                if screen_history is not None and manual_review is None and squares is not None:
+                    # Legal tracking covers normal play. Replay the sidebar when
+                    # attaching mid-game or when the visible board has diverged.
                     if "?" in squares or recognizer.motion:
                         last_bot_positions = None
                     else:
@@ -271,18 +282,27 @@ class CaptureWorker(QThread):
                             try:
                                 pgn = screen_history.to_pgn(placements)
                                 game = GameReview(pgn, bot_game=True)
-                                screen_selection = ReviewSelection(game, len(game.moves), True)
+                                board = game.board_at(len(game.moves))
+                                matches = [i for i, placement in enumerate(placements)
+                                           if placement == board.board_fen()]
+                                if len(matches) == 1:
+                                    tracker = PositionTracker()
+                                    tracker.board = board
+                                    tracker.synced = True
+                                    tracker.pending = board.board_fen()
+                                    tracker.pending_since = bot_since
+                                    orientation.black = bool(matches[0])
+                                    screen_history = None
                             except ValueError as error:
                                 screen_status = str(error)
 
-                with self.control:
-                    manual_review = self.review
                 requested_review = manual_review or screen_selection
                 if requested_review is not current_review:
                     current_review = requested_review
                     review_tracker = ReviewTracker(current_review) if current_review else None
-                    tracker = PositionTracker()
-                    orientation = Orientation()
+                    if not bot_context or manual_review is not None:
+                        tracker = PositionTracker()
+                        orientation = Orientation()
                     pending_calibration = None
                     analyzer.submit(None)
                     publish(Tracking("Review · waiting for the selected board" if current_review
@@ -324,7 +344,7 @@ class CaptureWorker(QThread):
                     recognition_ms = (time.perf_counter() - started) * 1000
                     unknown = int((squares == "?").sum())
                     start_tracking = time.perf_counter()
-                    if self.screen_review and review_tracker is None:
+                    if self.screen_review and review_tracker is None and not bot_context:
                         status = Tracking(screen_status)
                         fen = None
                         board = None
@@ -334,10 +354,7 @@ class CaptureWorker(QThread):
                             motion=recognizer.motion
                         )
                         board = review_tracker.board
-                        if current_review.bot_game and board is not None:
-                            fen = analysis_fen(status, board.turn, orientation.black)
-                        else:
-                            fen = status.fen if not status.game_over else None
+                        fen = status.fen if not status.game_over else None
                     else:
                         placement = orientation.canonical(squares, tracker.board.board_fen(),
                                                           opening_side=opening_side, new_game=new_game_visible)
@@ -347,8 +364,17 @@ class CaptureWorker(QThread):
                             tracker.observe(placement, unknown, captured_at=captured_at, motion=recognizer.motion,
                                             black=orientation.black is True, confirmed_opening=confirmed_opening)
                             if placement is not None and (not new_game_visible or opening_side is not None)
-                            else invalidate("Show a clear starting board to detect orientation")
+                            else invalidate(screen_status if bot_context else "Show a clear starting board to detect orientation")
                         )
+                        if (bot_context and status.fen and not status.game_over and tracker.board.move_stack
+                                and not status.message.startswith("Bot game")):
+                            previous = tracker.board.copy(stack=1)
+                            move = previous.pop()
+                            turn = "White" if tracker.board.turn else "Black"
+                            separator = "." if previous.turn else "..."
+                            label = f"{previous.fullmove_number}{separator}{previous.san(move)}"
+                            status = Tracking(f"Bot game · {label} · {turn} to move", status.fen)
+                            tracker.result = status
                         fen = analysis_fen(status, tracker.board.turn, orientation.black)
                         board = tracker.board
                     tracking_ms = (time.perf_counter() - start_tracking) * 1000

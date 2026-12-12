@@ -44,3 +44,5 @@ The engine receives a complete FEN and an independent copy of the verified move 
 ## Remaining constraints
 
 The pixel classifier is limited to calibrated themes, known pieces and square-aligned crops. Clock, move-list, and arbitrary diagram import are outside the current capture pipeline. Perspective distortion, display scaling and multiple shared outputs require explicit geometry support. Two-ply recovery is intentionally bounded. A long gap may require returning to a previously verified board or resetting at the next game. Capture age is timed from Qt’s callback, and does not include compositor-to-callback or monitor scanout.
+
+In full-monitor bot practice, the capture helper fingerprints the address and Play Bots heading separately from the move panel. Each frame carries the current page evidence. A verified move-list replay seeds the legal tracker. The tracker can follow a unique one- or two-ply change while sidebar OCR is pending or the first row has scrolled out of view. Loss of page evidence clears the bot session.
