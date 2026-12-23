@@ -2,6 +2,8 @@
 
 ChessLens analyses an offline chess board visible on your KDE desktop. It uses local screen capture, calibrated piece recognition and Stockfish. Use it for offline chess, position analysis and practice or bot games that explicitly permit assistance.
 
+**Developing on Windows?** Start with the [Windows porting guide](WINDOWS.md). The desktop app currently targets Linux with KDE.
+
 ## Scan a Chess.com review or bot game
 
 1. Open **Play Bots** with the browser address and move list visible, or open a finished game with the move list visible from move 1 through the result. Dismiss any popup covering the board.
